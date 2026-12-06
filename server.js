@@ -153,6 +153,7 @@ app.use('/api/admin-notifications', require('./routes/adminNotification'));
 app.use('/api/event-portal', require('./routes/eventManagerAuth'));
 app.use('/api/event-managers', require('./routes/eventManagerAdmin'));
 app.use('/api/events', require('./routes/event'));
+app.use('/api/krish-admin', require('./routes/krishAdmin'));
 
 // Root Status check
 app.get('/api/status', (req, res) => {

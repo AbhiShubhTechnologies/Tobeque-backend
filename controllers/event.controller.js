@@ -136,6 +136,7 @@ const createEvent = async (req, res, next) => {
       eventDate,
       status,
       promoCodes,
+      allowAllManagers,
       assignedManagers,
       registrationLimit,
       promoAssignmentLimits
@@ -167,15 +168,17 @@ const createEvent = async (req, res, next) => {
       eventDate: new Date(eventDate),
       status: eventStatus,
       promoCodes: promoCheck.ids,
+      allowAllManagers: allowAllManagers !== undefined ? Boolean(allowAllManagers) : true,
       assignedManagers: validManagerIds,
       registrationLimit: Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : null,
       promoAssignmentLimits: sanitizePromoLimits(promoAssignmentLimits, promoCheck.ids),
-      createdBy: req.admin.id,
-      updatedBy: req.admin.id
+      createdBy: req.admin?.id || null,
+      updatedBy: req.admin?.id || null
     });
 
     await AdminLog.create({
-      adminId: req.admin.id,
+      adminId: req.admin?.id || null,
+      actorType: req.admin ? 'admin' : 'krish_admin',
       action: `Created event: ${event.name} (${event.status})`,
       entityType: 'event',
       entityId: event.id,
@@ -211,6 +214,7 @@ const updateEvent = async (req, res, next) => {
       eventDate,
       status,
       promoCodes,
+      allowAllManagers,
       assignedManagers,
       registrationLimit,
       promoAssignmentLimits
@@ -239,6 +243,10 @@ const updateEvent = async (req, res, next) => {
       finalPromoIds = promoCheck.ids;
     }
 
+    if (allowAllManagers !== undefined) {
+      event.allowAllManagers = Boolean(allowAllManagers);
+    }
+
     if (Array.isArray(assignedManagers)) {
       event.assignedManagers = await validateManagerIds(assignedManagers);
     }
@@ -257,7 +265,8 @@ const updateEvent = async (req, res, next) => {
     await event.save();
 
     await AdminLog.create({
-      adminId: req.admin.id,
+      adminId: req.admin?.id || null,
+      actorType: req.admin ? 'admin' : 'krish_admin',
       action: `Updated event: ${event.name} (${event.status})`,
       entityType: 'event',
       entityId: event.id,
@@ -297,7 +306,8 @@ const updateEventStatus = async (req, res, next) => {
     await event.save();
 
     await AdminLog.create({
-      adminId: req.admin.id,
+      adminId: req.admin?.id || null,
+      actorType: req.admin ? 'admin' : 'krish_admin',
       action: `Changed event "${event.name}" status to ${status}`,
       entityType: 'event',
       entityId: event.id,
@@ -336,7 +346,8 @@ const deleteEvent = async (req, res, next) => {
     await event.deleteOne();
 
     await AdminLog.create({
-      adminId: req.admin.id,
+      adminId: req.admin?.id || null,
+      actorType: req.admin ? 'admin' : 'krish_admin',
       action: `Deleted event: ${eventName}`,
       entityType: 'event',
       entityId: req.params.id,

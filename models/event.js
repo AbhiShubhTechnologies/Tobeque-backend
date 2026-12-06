@@ -37,6 +37,10 @@ const EventSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Coupon'
   }],
+  allowAllManagers: {
+    type: Boolean,
+    default: true
+  },
   assignedManagers: [{
     type: mongoose.Schema.Types.ObjectId,
     ref: 'EventManager'

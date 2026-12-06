@@ -83,7 +83,8 @@ const createCoupon = async (req, res, next) => {
     });
 
     await AdminLog.create({
-      adminId: req.admin.id,
+      adminId: req.admin?.id || null,
+      actorType: req.admin ? 'admin' : 'krish_admin',
       action: `Created coupon code: ${coupon.code}`,
       entityType: 'coupon',
       entityId: coupon.id,
@@ -154,7 +155,8 @@ const updateCoupon = async (req, res, next) => {
     await coupon.save();
 
     await AdminLog.create({
-      adminId: req.admin.id,
+      adminId: req.admin?.id || null,
+      actorType: req.admin ? 'admin' : 'krish_admin',
       action: `Updated coupon: ${coupon.code}`,
       entityType: 'coupon',
       entityId: coupon.id,
@@ -187,7 +189,8 @@ const deleteCoupon = async (req, res, next) => {
     await coupon.deleteOne();
 
     await AdminLog.create({
-      adminId: req.admin.id,
+      adminId: req.admin?.id || null,
+      actorType: req.admin ? 'admin' : 'krish_admin',
       action: `Deleted coupon: ${couponCode}`,
       entityType: 'coupon',
       entityId: couponId,

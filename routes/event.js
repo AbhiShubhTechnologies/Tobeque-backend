@@ -8,9 +8,9 @@ const {
   deleteEvent,
   getEventParticipants
 } = require('../controllers/event.controller');
-const { protect, authorize } = require('../middlewares/auth');
+const { protectKrishAdmin } = require('../middlewares/krishAdminAuth');
 
-router.use(protect, authorize('superadmin', 'manager'));
+router.use(protectKrishAdmin);
 
 router.get('/', getEvents);
 router.get('/participants', getEventParticipants);

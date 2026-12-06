@@ -257,14 +257,15 @@ const createEventManager = async (req, res, next) => {
       email: cleanEmail,
       password: String(password),
       status: status !== undefined ? Boolean(status) : true,
-      createdBy: req.admin.id,
-      updatedBy: req.admin.id
+      createdBy: req.admin?.id || null,
+      updatedBy: req.admin?.id || null
     });
 
     await syncManagerEventAssignments(manager._id, assignedEventIds);
 
     await AdminLog.create({
-      adminId: req.admin.id,
+      adminId: req.admin?.id || null,
+      actorType: req.admin ? 'admin' : 'krish_admin',
       action: `Created Event Manager account: ${manager.username} (${manager.email})`,
       entityType: 'event_manager',
       entityId: manager.id,
@@ -351,7 +352,8 @@ const updateEventManager = async (req, res, next) => {
     }
 
     await AdminLog.create({
-      adminId: req.admin.id,
+      adminId: req.admin?.id || null,
+      actorType: req.admin ? 'admin' : 'krish_admin',
       action: `Updated Event Manager ${manager.username}${changes.length ? ` (${changes.join(', ')})` : ''}`,
       entityType: 'event_manager',
       entityId: manager.id,
@@ -395,7 +397,8 @@ const resetEventManagerPassword = async (req, res, next) => {
     await manager.save();
 
     await AdminLog.create({
-      adminId: req.admin.id,
+      adminId: req.admin?.id || null,
+      actorType: req.admin ? 'admin' : 'krish_admin',
       action: `Reset password and revoked active sessions for Event Manager: ${manager.username}`,
       entityType: 'event_manager',
       entityId: manager.id,
@@ -430,7 +433,8 @@ const toggleEventManagerStatus = async (req, res, next) => {
     await manager.save();
 
     await AdminLog.create({
-      adminId: req.admin.id,
+      adminId: req.admin?.id || null,
+      actorType: req.admin ? 'admin' : 'krish_admin',
       action: `${nextStatus ? 'Activated' : 'Deactivated'} Event Manager account: ${manager.username}`,
       entityType: 'event_manager',
       entityId: manager.id,

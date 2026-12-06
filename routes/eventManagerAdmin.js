@@ -7,14 +7,14 @@ const {
   resetEventManagerPassword,
   toggleEventManagerStatus
 } = require('../controllers/eventManagerAuth.controller');
-const { protect, authorize } = require('../middlewares/auth');
+const { protectSuperadminOrKrishAdmin } = require('../middlewares/krishAdminAuth');
 
-router.use(protect);
+router.use(protectSuperadminOrKrishAdmin);
 
-router.get('/', authorize('superadmin', 'manager'), getEventManagers);
-router.post('/', authorize('superadmin'), createEventManager);
-router.put('/:id', authorize('superadmin'), updateEventManager);
-router.put('/:id/password', authorize('superadmin'), resetEventManagerPassword);
-router.put('/:id/status', authorize('superadmin'), toggleEventManagerStatus);
+router.get('/', getEventManagers);
+router.post('/', createEventManager);
+router.put('/:id', updateEventManager);
+router.put('/:id/password', resetEventManagerPassword);
+router.put('/:id/status', toggleEventManagerStatus);
 
 module.exports = router;

@@ -4,7 +4,12 @@ const AdminLogSchema = new mongoose.Schema({
   adminId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Admin',
-    required: true
+    required: false,
+    default: null
+  },
+  actorType: {
+    type: String,
+    default: 'admin'
   },
   action: {
     type: String,

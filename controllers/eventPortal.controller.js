@@ -76,7 +76,10 @@ async function validateEventAndCouponForManager(eventId, couponId, managerId) {
 
   const event = await Event.findOne({
     _id: eventId,
-    assignedManagers: managerId
+    $or: [
+      { allowAllManagers: { $ne: false } },
+      { assignedManagers: managerId }
+    ]
   });
 
   if (!event) {
@@ -173,8 +176,11 @@ const getManagerEvents = async (req, res, next) => {
   try {
     const now = new Date();
     const events = await Event.find({
-      assignedManagers: req.eventManager._id,
-      status: 'active'
+      status: 'active',
+      $or: [
+        { allowAllManagers: { $ne: false } },
+        { assignedManagers: req.eventManager._id }
+      ]
     })
       .populate('promoCodes')
       .sort({ eventDate: 1, createdAt: -1 });
