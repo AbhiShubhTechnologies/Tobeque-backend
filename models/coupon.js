@@ -20,6 +20,10 @@ const CouponSchema = new mongoose.Schema({
     type: Number,
     default: 0.00
   },
+  maxDiscountAmount: {
+    type: Number,
+    default: null
+  },
   usageLimit: {
     type: Number,
     default: 100
@@ -41,6 +45,10 @@ const CouponSchema = new mongoose.Schema({
     default: true
   },
   freeShipping: {
+    type: Boolean,
+    default: false
+  },
+  show_on_event_form: {
     type: Boolean,
     default: false
   }

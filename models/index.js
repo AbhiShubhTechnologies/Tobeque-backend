@@ -23,6 +23,10 @@ const JobPosting = require('./jobPosting');
 const CommunityStyle = require('./communityStyle');
 const AboutUs = require('./aboutUs');
 const AdminNotification = require('./adminNotification');
+const EventManager = require('./eventManager');
+const Event = require('./event');
+const EventRegistration = require('./eventRegistration');
+const CustomerPromoAssignment = require('./customerPromoAssignment');
 
 module.exports = {
   sequelize: mongoose, // Keep database interface name compatible
@@ -50,5 +54,9 @@ module.exports = {
   JobPosting,
   CommunityStyle,
   AboutUs,
-  AdminNotification
+  AdminNotification,
+  EventManager,
+  Event,
+  EventRegistration,
+  CustomerPromoAssignment
 };

@@ -22,6 +22,10 @@ const UserSchema = new mongoose.Schema({
   phone: {
     type: String
   },
+  phoneVerified: {
+    type: Boolean,
+    default: false
+  },
   status: {
     type: String,
     enum: ['active', 'blocked'],

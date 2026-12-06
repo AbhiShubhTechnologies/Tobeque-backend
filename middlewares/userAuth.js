@@ -106,4 +106,35 @@ const protectUser = async (req, res, next) => {
   }
 };
 
-module.exports = { protectUser };
+/**
+ * Optional user auth middleware for endpoints like /validate-coupon that work publicly
+ * for standard coupons while authenticating customers for event-restricted promo codes.
+ */
+const optionalProtectUser = async (req, res, next) => {
+  if (
+    !req.headers.authorization ||
+    !req.headers.authorization.startsWith('Bearer')
+  ) {
+    req.user = null;
+    return next();
+  }
+
+  try {
+    const token = req.headers.authorization.split(' ')[1];
+    const decoded = jwt.verify(
+      token,
+      process.env.JWT_SECRET || 'supersecretjwtsecretkeyshouldbecomplex39284'
+    );
+    if (decoded.type !== 'user') {
+      req.user = null;
+      return next();
+    }
+    const user = await User.findById(decoded.id).select('-password -otpCode -otpExpiry');
+    req.user = user && user.status !== 'blocked' ? user : null;
+  } catch {
+    req.user = null;
+  }
+  return next();
+};
+
+module.exports = { protectUser, optionalProtectUser };

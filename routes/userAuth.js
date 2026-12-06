@@ -15,13 +15,13 @@ const {
   updateFcmToken,
   removeFcmToken
 } = require('../controllers/userAuth.controller');
-const { protectUser } = require('../middlewares/userAuth');
+const { protectUser, optionalProtectUser } = require('../middlewares/userAuth');
 const upload = require('../middlewares/upload');
 
 // Public routes
 router.post('/send-otp', sendOtp);
 router.post('/verify-otp', verifyOtp);
-router.post('/validate-coupon', validateCoupon);
+router.post('/validate-coupon', optionalProtectUser, validateCoupon);
 router.get('/razorpay/config', getRazorpayConfig);
 
 // Protected user routes

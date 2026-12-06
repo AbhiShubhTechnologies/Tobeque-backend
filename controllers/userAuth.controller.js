@@ -6,6 +6,7 @@ const Razorpay = require('razorpay');
 const crypto = require('crypto');
 const { notifyAdminNewOrder } = require('../utils/adminNotificationService');
 const { sendPurchaseEvent } = require('../utils/metaCapi');
+const { validateCouponForCustomer, claimCouponForRedemption } = require('../utils/couponService');
 
 // Development fallback OTP if Fast2SMS key is missing
 const DEV_OTP = '123456';
@@ -240,6 +241,7 @@ const verifyOtp = async (req, res, next) => {
     // Clear OTP after successful use & record activity
     user.otpCode = null;
     user.otpExpiry = null;
+    user.phoneVerified = true;
     user.lastActiveAt = new Date();
     await user.save();
 
@@ -278,42 +280,15 @@ const verifyOtp = async (req, res, next) => {
 
 // @desc    Validate a coupon code
 // @route   POST /api/user-auth/validate-coupon
-// @access  Public
+// @access  Public (customer auth enforced when coupon is event-restricted)
 const validateCoupon = async (req, res, next) => {
   try {
     const { code, cartTotal } = req.body;
-
-    if (!code) {
-      return res.status(400).json({ success: false, error: 'Coupon code is required' });
-    }
-
-    const codeUpper = code.toString().toUpperCase().trim();
-    const coupon = await Coupon.findOne({ code: codeUpper });
-
-    if (!coupon) {
-      return res.status(404).json({ success: false, error: 'Invalid coupon code' });
-    }
-
-    if (!coupon.status) {
-      return res.status(400).json({ success: false, error: 'This coupon is no longer active' });
-    }
-
-    const now = new Date();
-    if (coupon.startDate && new Date(coupon.startDate) > now) {
-      return res.status(400).json({ success: false, error: 'This coupon is not active yet' });
-    }
-
-    if (coupon.expiryDate && new Date(coupon.expiryDate) < now) {
-      return res.status(400).json({ success: false, error: 'This coupon has expired' });
-    }
-
-    if (coupon.usedCount >= coupon.usageLimit) {
-      return res.status(400).json({ success: false, error: 'This coupon has reached its usage limit' });
-    }
-
-    if (cartTotal && parseFloat(cartTotal) < parseFloat(coupon.minOrderAmount)) {
-      return res.status(400).json({ success: false, error: `Minimum order amount of ₹${coupon.minOrderAmount} required` });
-    }
+    const { coupon } = await validateCouponForCustomer({
+      code,
+      subtotal: cartTotal,
+      customer: req.user || null
+    });
 
     res.json({
       success: true,
@@ -322,10 +297,15 @@ const validateCoupon = async (req, res, next) => {
         type: coupon.type,
         discountValue: coupon.discountValue,
         minOrderAmount: coupon.minOrderAmount,
-        freeShipping: coupon.freeShipping
+        maxDiscountAmount: coupon.maxDiscountAmount ?? null,
+        freeShipping: coupon.freeShipping,
+        show_on_event_form: Boolean(coupon.show_on_event_form)
       }
     });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, error: error.message });
+    }
     next(error);
   }
 };
@@ -504,32 +484,22 @@ const createOrder = async (req, res, next) => {
 
     let discountAmount = 0;
     let appliedCouponCode = null;
+    let couponClaim = null;
 
-    if (couponCode) {
-      const codeUpper = couponCode.toString().toUpperCase().trim();
-      const coupon = await Coupon.findOne({ code: codeUpper, status: true });
-      
-      if (coupon) {
-        const now = new Date();
-        const isStarted = !coupon.startDate || new Date(coupon.startDate) <= now;
-        const isNotExpired = !coupon.expiryDate || new Date(coupon.expiryDate) >= now;
-        const hasUsageLeft = coupon.usedCount < coupon.usageLimit;
-        const meetsMinOrder = subtotal >= parseFloat(coupon.minOrderAmount);
-
-        if (isStarted && isNotExpired && hasUsageLeft && meetsMinOrder) {
-          appliedCouponCode = coupon.code;
-          if (coupon.type === 'percentage') {
-            discountAmount = (subtotal * parseFloat(coupon.discountValue)) / 100;
-          } else {
-            discountAmount = parseFloat(coupon.discountValue);
-          }
-          // Cap discount at subtotal
-          if (discountAmount > subtotal) discountAmount = subtotal;
-          
-          // Increment usage count
-          coupon.usedCount += 1;
-          await coupon.save();
-        }
+    if (couponCode && String(couponCode).trim()) {
+      try {
+        couponClaim = await claimCouponForRedemption({
+          code: couponCode,
+          subtotal,
+          customer: req.user
+        });
+        appliedCouponCode = couponClaim.coupon.code;
+        discountAmount = couponClaim.discountAmount;
+      } catch (couponErr) {
+        return res.status(couponErr.statusCode || 400).json({
+          success: false,
+          error: couponErr.message
+        });
       }
     }
 
@@ -557,28 +527,38 @@ const createOrder = async (req, res, next) => {
     const finalBillingAddress = typeof billingAddress === 'object' ? billingAddress : finalAddress;
     const billingAddressString = JSON.stringify(finalBillingAddress);
 
-    // Create the order
-    const order = await Order.create({
-      user: req.user.id,
-      orderNumber,
-      subtotal,
-      shippingCost,
-      totalAmount,
-      orderStatus: 'pending',
-      paymentStatus: (paymentMethod === 'cod' && totalAmount > 0) ? 'pending' : 'paid',
-      paymentMethod: paymentMethod || 'cod',
-      shippingStatus: 'pending',
-      shippingAddress: addressString,
-      billingAddress: billingAddressString,
-      discountAmount,
-      taxAmount: finalTaxAmount,
-      couponCode: appliedCouponCode,
-      notes,
-      companyName: companyName || '',
-      companyGst: companyGst || '',
-      metaEventId: metaEventId || (`evt_${orderNumber}`),
-      metaPurchaseSent: false
-    });
+    // Create the order (roll back coupon claim if DB write fails)
+    let order;
+    try {
+      order = await Order.create({
+        user: req.user.id,
+        orderNumber,
+        subtotal,
+        shippingCost,
+        totalAmount,
+        orderStatus: 'pending',
+        paymentStatus: (paymentMethod === 'cod' && totalAmount > 0) ? 'pending' : 'paid',
+        paymentMethod: paymentMethod || 'cod',
+        shippingStatus: 'pending',
+        shippingAddress: addressString,
+        billingAddress: billingAddressString,
+        discountAmount,
+        taxAmount: finalTaxAmount,
+        couponCode: appliedCouponCode,
+        notes,
+        companyName: companyName || '',
+        companyGst: companyGst || '',
+        metaEventId: metaEventId || (`evt_${orderNumber}`),
+        metaPurchaseSent: false
+      });
+
+      if (couponClaim) {
+        await couponClaim.attachOrder(order._id);
+      }
+    } catch (orderErr) {
+      if (couponClaim) await couponClaim.rollback();
+      throw orderErr;
+    }
 
     // Create order items and deduct inventory
     for (const pItem of processedItems) {
@@ -721,24 +701,19 @@ const createRazorpayOrder = async (req, res, next) => {
     }
 
     let discountAmount = 0;
-    if (couponCode) {
-      const codeUpper = couponCode.toString().toUpperCase().trim();
-      const coupon = await Coupon.findOne({ code: codeUpper });
-      if (coupon && coupon.status) {
-        const now = new Date();
-        const isStarted = !coupon.startDate || new Date(coupon.startDate) <= now;
-        const isNotExpired = !coupon.expiryDate || new Date(coupon.expiryDate) >= now;
-        const hasUsageLeft = coupon.usedCount < coupon.usageLimit;
-        const meetsMinOrder = subtotal >= parseFloat(coupon.minOrderAmount);
-
-        if (isStarted && isNotExpired && hasUsageLeft && meetsMinOrder) {
-          if (coupon.type === 'percentage') {
-            discountAmount = (subtotal * parseFloat(coupon.discountValue)) / 100;
-          } else {
-            discountAmount = parseFloat(coupon.discountValue);
-          }
-          if (discountAmount > subtotal) discountAmount = subtotal;
-        }
+    if (couponCode && String(couponCode).trim()) {
+      try {
+        const result = await validateCouponForCustomer({
+          code: couponCode,
+          subtotal,
+          customer: req.user
+        });
+        discountAmount = result.discountAmount;
+      } catch (couponErr) {
+        return res.status(couponErr.statusCode || 400).json({
+          success: false,
+          error: couponErr.message
+        });
       }
     }
 
@@ -803,7 +778,10 @@ const verifyRazorpayPayment = async (req, res, next) => {
       couponCode, 
       notes,
       companyName,
-      companyGst
+      companyGst,
+      metaEventId,
+      fbp,
+      fbc
     } = req.body;
 
     const isZeroAmountOrder = (razorpay_order_id === 'order_zero_discount' || razorpay_payment_id === 'pay_zero_discount');
@@ -821,6 +799,17 @@ const verifyRazorpayPayment = async (req, res, next) => {
 
       if (digest !== razorpay_signature) {
         return res.status(400).json({ success: false, error: 'Payment signature verification failed. Transaction is not legit!' });
+      }
+
+      // Idempotency guard for duplicate verification callbacks / webhooks
+      const existingOrder = await Order.findOne({ razorpayOrderId: razorpay_order_id });
+      if (existingOrder) {
+        return res.status(200).json({
+          success: true,
+          message: 'Order already verified',
+          order: existingOrder,
+          metaEventId: existingOrder.metaEventId
+        });
       }
     }
 
@@ -852,16 +841,21 @@ const verifyRazorpayPayment = async (req, res, next) => {
 
     let discountAmount = 0;
     let appliedCouponCode = null;
-    if (couponCode) {
-      const codeUpper = couponCode.toString().toUpperCase().trim();
-      const coupon = await Coupon.findOne({ code: codeUpper });
-      if (coupon && coupon.status) {
-        appliedCouponCode = coupon.code;
-        if (coupon.type === 'percentage') discountAmount = (subtotal * parseFloat(coupon.discountValue)) / 100;
-        else discountAmount = parseFloat(coupon.discountValue);
-        if (discountAmount > subtotal) discountAmount = subtotal;
-        coupon.usedCount += 1;
-        await coupon.save();
+    let couponClaim = null;
+    if (couponCode && String(couponCode).trim()) {
+      try {
+        couponClaim = await claimCouponForRedemption({
+          code: couponCode,
+          subtotal,
+          customer: req.user
+        });
+        appliedCouponCode = couponClaim.coupon.code;
+        discountAmount = couponClaim.discountAmount;
+      } catch (couponErr) {
+        return res.status(couponErr.statusCode || 400).json({
+          success: false,
+          error: couponErr.message
+        });
       }
     }
 
@@ -878,19 +872,29 @@ const verifyRazorpayPayment = async (req, res, next) => {
     };
     const finalBillingAddress = typeof billingAddress === 'object' ? billingAddress : finalAddress;
 
-    const order = await Order.create({
-      user: req.user.id, orderNumber, subtotal, shippingCost, totalAmount, orderStatus: 'pending',
-      paymentStatus: 'paid',
-      paymentMethod: 'online',
-      shippingStatus: 'pending',
-      shippingAddress: JSON.stringify(finalAddress), billingAddress: JSON.stringify(finalBillingAddress),
-      discountAmount, taxAmount: finalTaxAmount, couponCode: appliedCouponCode, notes,
-      companyName: companyName || '', companyGst: companyGst || '',
-      razorpayOrderId: isZeroAmountOrder ? 'order_zero_discount' : razorpay_order_id,
-      razorpayPaymentId: isZeroAmountOrder ? 'pay_zero_discount' : razorpay_payment_id,
-      metaEventId: metaEventId || (`evt_${orderNumber}`),
-      metaPurchaseSent: false
-    });
+    let order;
+    try {
+      order = await Order.create({
+        user: req.user.id, orderNumber, subtotal, shippingCost, totalAmount, orderStatus: 'pending',
+        paymentStatus: 'paid',
+        paymentMethod: 'online',
+        shippingStatus: 'pending',
+        shippingAddress: JSON.stringify(finalAddress), billingAddress: JSON.stringify(finalBillingAddress),
+        discountAmount, taxAmount: finalTaxAmount, couponCode: appliedCouponCode, notes,
+        companyName: companyName || '', companyGst: companyGst || '',
+        razorpayOrderId: isZeroAmountOrder ? 'order_zero_discount' : razorpay_order_id,
+        razorpayPaymentId: isZeroAmountOrder ? 'pay_zero_discount' : razorpay_payment_id,
+        metaEventId: metaEventId || (`evt_${orderNumber}`),
+        metaPurchaseSent: false
+      });
+
+      if (couponClaim) {
+        await couponClaim.attachOrder(order._id);
+      }
+    } catch (orderErr) {
+      if (couponClaim) await couponClaim.rollback();
+      throw orderErr;
+    }
 
     for (const pItem of processedItems) {
       await OrderItem.create({

@@ -150,6 +150,9 @@ app.use('/api/contact', require('./routes/contact'));
 app.use('/api/account-deletion', require('./routes/accountDeletion'));
 app.use('/api/notifications', require('./routes/notification'));
 app.use('/api/admin-notifications', require('./routes/adminNotification'));
+app.use('/api/event-portal', require('./routes/eventManagerAuth'));
+app.use('/api/event-managers', require('./routes/eventManagerAdmin'));
+app.use('/api/events', require('./routes/event'));
 
 // Root Status check
 app.get('/api/status', (req, res) => {

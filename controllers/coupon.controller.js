@@ -15,12 +15,46 @@ const getCoupons = async (req, res, next) => {
   }
 };
 
+// @desc    Get Event-Eligible Coupons (active, not expired, usage left, show_on_event_form = true)
+// @route   GET /api/coupons/event-eligible
+// @access  Private (Admin)
+const getEventEligibleCoupons = async (req, res, next) => {
+  try {
+    const now = new Date();
+    const coupons = await Coupon.find({
+      status: true,
+      show_on_event_form: true,
+      expiryDate: { $gte: now },
+      $expr: { $lt: ['$usedCount', '$usageLimit'] }
+    }).sort({ createdAt: -1 });
+
+    res.json({
+      success: true,
+      coupons
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 // @desc    Create Coupon
 // @route   POST /api/coupons
 // @access  Private
 const createCoupon = async (req, res, next) => {
   try {
-    const { code, type, discountValue, minOrderAmount, usageLimit, startDate, expiryDate, status, freeShipping } = req.body;
+    const {
+      code,
+      type,
+      discountValue,
+      minOrderAmount,
+      maxDiscountAmount,
+      usageLimit,
+      startDate,
+      expiryDate,
+      status,
+      freeShipping,
+      show_on_event_form
+    } = req.body;
 
     const codeUpper = code.toString().toUpperCase().trim();
 
@@ -29,16 +63,23 @@ const createCoupon = async (req, res, next) => {
       return res.status(400).json({ success: false, error: `Coupon code '${codeUpper}' already exists` });
     }
 
+    const parsedMaxDiscount =
+      maxDiscountAmount !== undefined && maxDiscountAmount !== '' && maxDiscountAmount !== null
+        ? parseFloat(maxDiscountAmount)
+        : null;
+
     const coupon = await Coupon.create({
       code: codeUpper,
       type,
       discountValue: parseFloat(discountValue),
       minOrderAmount: minOrderAmount ? parseFloat(minOrderAmount) : 0.00,
+      maxDiscountAmount: Number.isFinite(parsedMaxDiscount) ? parsedMaxDiscount : null,
       usageLimit: usageLimit ? parseInt(usageLimit) : 100,
       startDate,
       expiryDate,
       status: status !== undefined ? status : true,
-      freeShipping: freeShipping !== undefined ? freeShipping : false
+      freeShipping: freeShipping !== undefined ? freeShipping : false,
+      show_on_event_form: Boolean(show_on_event_form)
     });
 
     await AdminLog.create({
@@ -69,7 +110,19 @@ const updateCoupon = async (req, res, next) => {
       return res.status(404).json({ success: false, error: 'Coupon not found' });
     }
 
-    const { code, type, discountValue, minOrderAmount, usageLimit, startDate, expiryDate, status, freeShipping } = req.body;
+    const {
+      code,
+      type,
+      discountValue,
+      minOrderAmount,
+      maxDiscountAmount,
+      usageLimit,
+      startDate,
+      expiryDate,
+      status,
+      freeShipping,
+      show_on_event_form
+    } = req.body;
 
     if (code) {
       const codeUpper = code.toString().toUpperCase().trim();
@@ -85,11 +138,18 @@ const updateCoupon = async (req, res, next) => {
     coupon.type = type || coupon.type;
     coupon.discountValue = discountValue !== undefined ? parseFloat(discountValue) : coupon.discountValue;
     coupon.minOrderAmount = minOrderAmount !== undefined ? parseFloat(minOrderAmount) : coupon.minOrderAmount;
+    if (maxDiscountAmount !== undefined) {
+      const parsedMax = maxDiscountAmount !== '' && maxDiscountAmount !== null ? parseFloat(maxDiscountAmount) : null;
+      coupon.maxDiscountAmount = Number.isFinite(parsedMax) ? parsedMax : null;
+    }
     coupon.usageLimit = usageLimit !== undefined ? parseInt(usageLimit) : coupon.usageLimit;
     coupon.startDate = startDate || coupon.startDate;
     coupon.expiryDate = expiryDate || coupon.expiryDate;
     coupon.status = status !== undefined ? status : coupon.status;
     coupon.freeShipping = freeShipping !== undefined ? freeShipping : coupon.freeShipping;
+    if (show_on_event_form !== undefined) {
+      coupon.show_on_event_form = Boolean(show_on_event_form);
+    }
 
     await coupon.save();
 
@@ -145,6 +205,7 @@ const deleteCoupon = async (req, res, next) => {
 
 module.exports = {
   getCoupons,
+  getEventEligibleCoupons,
   createCoupon,
   updateCoupon,
   deleteCoupon
