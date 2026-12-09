@@ -1,40 +1,155 @@
+const fs = require('fs');
+const path = require('path');
 const AccountDeletionRequest = require('../models/accountDeletionRequest');
 const { User, Order } = require('../models');
 const RefundRequest = require('../models/refundRequest');
 const { sendOtpViaSMS } = require('../utils/smsService');
+const {
+  DEMO_OTP,
+  isDemoPhoneNumber,
+  normalizePhone,
+  getPhoneSearchQuery,
+} = require('../utils/phoneUtils');
 
 const OTP_EXPIRY_MINUTES = 10;
 
-// Apple Review demo credentials
-const DEMO_PHONE_LAST10 = '9999999999';
-const DEMO_OTP = '123456';
+function removeLocalProfilePhotoIfPresent(profilePhoto) {
+  if (!profilePhoto || typeof profilePhoto !== 'string') return;
+  if (!profilePhoto.startsWith('/uploads/')) return;
 
-const isDemoPhoneNumber = (p) => {
-  if (!p) return false;
-  const digits = String(p).replace(/\D/g, '');
-  return digits.slice(-10) === DEMO_PHONE_LAST10;
-};
+  try {
+    const uploadBase = process.env.UPLOAD_DIR
+      ? path.resolve(process.env.UPLOAD_DIR)
+      : path.resolve(__dirname, '../uploads');
+    const relativeSubpath = profilePhoto.replace(/^\/uploads\//, '');
+    const candidatePath = path.resolve(uploadBase, relativeSubpath);
+    if (candidatePath.startsWith(uploadBase) && fs.existsSync(candidatePath)) {
+      fs.unlinkSync(candidatePath);
+    }
+  } catch (err) {
+    console.warn('[AccountDeletion] Failed to remove local profile photo:', err.message);
+  }
+}
 
-// Standardize Indian phone numbers to +91XXXXXXXXXX
-const normalizePhone = (p) => {
-  if (!p) return '';
-  const digits = String(p).replace(/\D/g, '');
-  const last10 = digits.slice(-10);
-  return last10 ? `+91${last10}` : String(p).trim();
-};
+async function performPermanentAccountDeletion(user, req) {
+  const userId = user._id;
 
-const getPhoneSearchQuery = (p) => {
-  const digits = String(p).replace(/\D/g, '');
-  const last10 = digits.slice(-10);
-  if (!last10) return { phone: String(p).trim() };
-  return {
-    $or: [
-      { phone: `+91${last10}` },
-      { phone: last10 },
-      { phone: String(p).trim() },
-    ],
+  // ── Capture user snapshot BEFORE deletion (for admin audit trail) ────────
+  const userSnapshot = {
+    name: `${user.firstName || ''} ${user.lastName || ''}`.trim() || '(no name)',
+    phone: user.phone || null,
+    email: user.email || null,
+    gender: user.gender || null,
+    status: user.status,
+    createdAt: user.createdAt,
+    lastActiveAt: user.lastActiveAt,
   };
-};
+
+  // ── 1. Anonymize Orders ──────────────────────────────────────────────────
+  const anonymizedOrders = await Order.updateMany(
+    { user: userId },
+    {
+      $set: {
+        user: null,
+        shippingAddress: JSON.stringify({
+          name: '[deleted]',
+          phone: '[deleted]',
+          street: '[deleted]',
+          city: '[deleted]',
+          state: '[deleted]',
+          zip: '[deleted]',
+          country: 'India',
+        }),
+        billingAddress: JSON.stringify({
+          name: '[deleted]',
+          phone: '[deleted]',
+          street: '[deleted]',
+          city: '[deleted]',
+          state: '[deleted]',
+          zip: '[deleted]',
+          country: 'India',
+        }),
+      },
+    }
+  );
+
+  // ── 2. Anonymize Refund Requests ─────────────────────────────────────────
+  const anonymizedRefunds = await RefundRequest.updateMany(
+    { userId },
+    {
+      $set: {
+        userId: null,
+        name: '[deleted]',
+        email: '[deleted]@deleted.invalid',
+        phone: '[deleted]',
+      },
+    }
+  );
+
+  // ── 3. Log deletion history (before deleting user) ──────────────────────
+  const existingRequest = await AccountDeletionRequest.findOne({
+    identifier: { $in: [user.phone, user.email].filter(Boolean) },
+    status: 'pending',
+  });
+
+  const ipAddress =
+    req.headers['x-forwarded-for']?.split(',')[0]?.trim() ||
+    req.socket?.remoteAddress ||
+    '';
+
+  const deletionLogData = {
+    status: 'processed',
+    deletedViaOtp: true,
+    deletedAt: new Date(),
+    userSnapshot,
+    ordersAnonymized: anonymizedOrders.modifiedCount || 0,
+    refundsAnonymized: anonymizedRefunds.modifiedCount || 0,
+    ipAddress,
+  };
+
+  if (existingRequest) {
+    Object.assign(existingRequest, deletionLogData);
+    await existingRequest.save();
+  } else {
+    await AccountDeletionRequest.create({
+      identifier: user.phone || user.email || 'unknown',
+      reason: 'Account deleted via OTP verification on tobeque.com/delete-account',
+      ...deletionLogData,
+    });
+  }
+
+  // ── 4. Clear personal data, addresses, profile photo & FCM tokens, then delete ──
+  removeLocalProfilePhotoIfPresent(user.profilePhoto);
+
+  await User.updateOne(
+    { _id: userId },
+    {
+      $set: {
+        firstName: '',
+        lastName: '',
+        email: '',
+        phone: '',
+        phoneVerified: false,
+        otpCode: null,
+        otpExpiry: null,
+        address: '',
+        city: '',
+        state: '',
+        zipCode: '',
+        shippingAddress: '',
+        shippingCity: '',
+        shippingState: '',
+        shippingZipCode: '',
+        gender: '',
+        profilePhoto: '',
+        fcmToken: null,
+        devicePlatform: null,
+      },
+    }
+  );
+
+  await User.findByIdAndDelete(userId);
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // @desc   Step 1 — Send OTP to phone for deletion verification
@@ -110,6 +225,27 @@ exports.verifyAndDeleteAccount = async (req, res, next) => {
     }
 
     const searchQuery = getPhoneSearchQuery(phone);
+
+    // Apple App Store Review demo account bypass — does not require DB OTP or real user record
+    if (isDemoPhoneNumber(phone)) {
+      if (String(otp).trim() !== DEMO_OTP) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid OTP. Please try again.',
+        });
+      }
+
+      const demoUsers = await User.find(searchQuery).select('+otpCode +otpExpiry');
+      for (const demoUser of demoUsers) {
+        await performPermanentAccountDeletion(demoUser, req);
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: 'Account permanently deleted.',
+      });
+    }
+
     const user = await User.findOne(searchQuery).select('+otpCode +otpExpiry');
 
     // Generic error — do not reveal account existence
@@ -119,100 +255,15 @@ exports.verifyAndDeleteAccount = async (req, res, next) => {
       return res.status(401).json({ success: false, error: invalidMsg });
     }
 
-    if (isDemoPhoneNumber(phone)) {
-      if (String(otp).trim() !== DEMO_OTP) {
-        return res.status(401).json({ success: false, error: invalidMsg });
-      }
-    } else {
-      if (!user.otpCode || user.otpCode !== String(otp).trim()) {
-        return res.status(401).json({ success: false, error: invalidMsg });
-      }
-
-      if (!user.otpExpiry || new Date() > new Date(user.otpExpiry)) {
-        return res.status(401).json({ success: false, error: invalidMsg });
-      }
+    if (!user.otpCode || user.otpCode !== String(otp).trim()) {
+      return res.status(401).json({ success: false, error: invalidMsg });
     }
 
-    const userId = user._id;
-
-    // ── Capture user snapshot BEFORE deletion (for admin audit trail) ────────
-    const userSnapshot = {
-      name: `${user.firstName || ''} ${user.lastName || ''}`.trim() || '(no name)',
-      phone: user.phone || null,
-      email: user.email || null,
-      gender: user.gender || null,
-      status: user.status,
-      createdAt: user.createdAt,
-      lastActiveAt: user.lastActiveAt,
-    };
-
-    // ── 1. Anonymize Orders ────────────────────────────────────────────────
-    const anonymizedOrders = await Order.updateMany(
-      { user: userId },
-      {
-        $set: {
-          user: null,
-          shippingAddress: JSON.stringify({
-            name: '[deleted]', phone: '[deleted]', street: '[deleted]',
-            city: '[deleted]', state: '[deleted]', zip: '[deleted]', country: 'India',
-          }),
-          billingAddress: JSON.stringify({
-            name: '[deleted]', phone: '[deleted]', street: '[deleted]',
-            city: '[deleted]', state: '[deleted]', zip: '[deleted]', country: 'India',
-          }),
-        },
-      }
-    );
-
-    // ── 2. Anonymize Refund Requests ───────────────────────────────────────
-    const anonymizedRefunds = await RefundRequest.updateMany(
-      { userId },
-      {
-        $set: {
-          userId: null,
-          name: '[deleted]',
-          email: '[deleted]@deleted.invalid',
-          phone: '[deleted]',
-        },
-      }
-    );
-
-    // ── 3. Log deletion history (before deleting user) ────────────────────
-    // First check if a manual request exists for this user to update it;
-    // otherwise create a fresh auto-deletion log record.
-    const existingRequest = await AccountDeletionRequest.findOne({
-      identifier: { $in: [user.phone, user.email].filter(Boolean) },
-      status: 'pending',
-    });
-
-    const ipAddress =
-      req.headers['x-forwarded-for']?.split(',')[0]?.trim() ||
-      req.socket?.remoteAddress ||
-      '';
-
-    const deletionLogData = {
-      status: 'processed',
-      deletedViaOtp: true,
-      deletedAt: new Date(),
-      userSnapshot,
-      ordersAnonymized: anonymizedOrders.modifiedCount || 0,
-      refundsAnonymized: anonymizedRefunds.modifiedCount || 0,
-      ipAddress,
-    };
-
-    if (existingRequest) {
-      Object.assign(existingRequest, deletionLogData);
-      await existingRequest.save();
-    } else {
-      await AccountDeletionRequest.create({
-        identifier: user.phone || user.email || 'unknown',
-        reason: 'Account deleted via OTP verification on tobeque.com/delete-account',
-        ...deletionLogData,
-      });
+    if (!user.otpExpiry || new Date() > new Date(user.otpExpiry)) {
+      return res.status(401).json({ success: false, error: invalidMsg });
     }
 
-    // ── 4. Permanently delete the user ────────────────────────────────────
-    await User.findByIdAndDelete(userId);
+    await performPermanentAccountDeletion(user, req);
 
     return res.status(200).json({
       success: true,

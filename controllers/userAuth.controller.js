@@ -8,19 +8,54 @@ const { notifyAdminNewOrder } = require('../utils/adminNotificationService');
 const { sendPurchaseEvent } = require('../utils/metaCapi');
 const { validateCouponForCustomer, claimCouponForRedemption } = require('../utils/couponService');
 
+const {
+  DEMO_OTP,
+  DEMO_USER_DEFAULTS,
+  isDemoPhoneNumber,
+  normalizePhone,
+  getPhoneSearchQuery,
+} = require('../utils/phoneUtils');
+
 // Development fallback OTP if Fast2SMS key is missing
 const DEV_OTP = '123456';
 const OTP_EXPIRY_MINUTES = 30;
 
-// Apple Review demo credentials
-const DEMO_PHONE_LAST10 = '9999999999';
-const DEMO_OTP = '123456';
+async function ensureDemoUser(phone, { touchLastActive = false } = {}) {
+  const normalizedPhone = normalizePhone(phone);
+  const searchQuery = getPhoneSearchQuery(phone);
+  const oneYearFromNow = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
 
-const isDemoPhoneNumber = (p) => {
-  if (!p) return false;
-  const digits = String(p).replace(/\D/g, '');
-  return digits.slice(-10) === DEMO_PHONE_LAST10;
-};
+  let user = await User.findOne(searchQuery);
+
+  if (!user) {
+    user = await User.create({
+      phone: normalizedPhone,
+      firstName: DEMO_USER_DEFAULTS.firstName,
+      lastName: DEMO_USER_DEFAULTS.lastName,
+      email: DEMO_USER_DEFAULTS.email,
+      password: DEMO_OTP,
+      phoneVerified: true,
+      status: DEMO_USER_DEFAULTS.status,
+      otpCode: DEMO_OTP,
+      otpExpiry: oneYearFromNow,
+      lastActiveAt: new Date(),
+    });
+    return user;
+  }
+
+  if (!user.firstName) user.firstName = DEMO_USER_DEFAULTS.firstName;
+  if (!user.lastName) user.lastName = DEMO_USER_DEFAULTS.lastName;
+  if (!user.email) user.email = DEMO_USER_DEFAULTS.email;
+  if (user.status === 'blocked') user.status = 'active';
+  user.phoneVerified = true;
+  user.otpCode = DEMO_OTP;
+  user.otpExpiry = oneYearFromNow;
+  if (touchLastActive) {
+    user.lastActiveAt = new Date();
+  }
+  await user.save();
+  return user;
+}
 
 const generateUserToken = (id, client = 'app') => {
   const isWeb = client === 'web';
@@ -29,27 +64,6 @@ const generateUserToken = (id, client = 'app') => {
     process.env.JWT_SECRET || 'supersecretjwtsecretkeyshouldbecomplex39284',
     { expiresIn: isWeb ? '24h' : (process.env.USER_JWT_EXPIRE || '365d') }
   );
-};
-
-// Standardize Indian phone number formats (+919876543210, 9876543210, etc.)
-const normalizePhone = (p) => {
-  if (!p) return '';
-  const digits = String(p).replace(/\D/g, '');
-  const last10 = digits.slice(-10);
-  return last10 ? `+91${last10}` : String(p).trim();
-};
-
-const getPhoneSearchQuery = (p) => {
-  const digits = String(p).replace(/\D/g, '');
-  const last10 = digits.slice(-10);
-  if (!last10) return { phone: String(p).trim() };
-  return {
-    $or: [
-      { phone: `+91${last10}` },
-      { phone: last10 },
-      { phone: String(p).trim() }
-    ]
-  };
 };
 
 // @desc    Send OTP to mobile number
@@ -66,32 +80,9 @@ const sendOtp = async (req, res, next) => {
     const normalizedPhone = normalizePhone(phone);
     const searchQuery = getPhoneSearchQuery(phone);
 
-    // Apple App Store Review demo account bypass
+    // Apple App Store Review demo account bypass (recreates demo user if previously deleted)
     if (isDemoPhoneNumber(phone)) {
-      let user = await User.findOne(searchQuery);
-
-      if (!user) {
-        user = await User.create({
-          phone: normalizedPhone,
-          firstName: 'Apple',
-          lastName: 'Reviewer',
-          email: 'reviewer@tobeque.com',
-          password: DEMO_OTP,
-          status: 'active'
-        });
-      } else {
-        let changed = false;
-        if (!user.firstName) { user.firstName = 'Apple'; changed = true; }
-        if (!user.lastName) { user.lastName = 'Reviewer'; changed = true; }
-        if (!user.email) { user.email = 'reviewer@tobeque.com'; changed = true; }
-        if (user.status === 'blocked') { user.status = 'active'; changed = true; }
-        if (changed) await user.save();
-      }
-
-      // Set fixed OTP and long expiry for demo phone
-      user.otpCode = DEMO_OTP;
-      user.otpExpiry = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000); // 1 year
-      await user.save();
+      await ensureDemoUser(phone);
 
       // Skip SMS gateway and return success
       return res.json({
@@ -158,35 +149,13 @@ const verifyOtp = async (req, res, next) => {
     const searchQuery = getPhoneSearchQuery(phone);
     const normalizedPhone = normalizePhone(phone);
 
-    // Apple App Store Review demo account bypass
+    // Apple App Store Review demo account bypass (automatically recreates demo user if deleted)
     if (isDemoPhoneNumber(phone)) {
       if (String(otp).trim() !== DEMO_OTP) {
         return res.status(401).json({ success: false, error: 'Invalid OTP. Please try again.' });
       }
 
-      let user = await User.findOne(searchQuery);
-
-      if (!user) {
-        user = await User.create({
-          phone: normalizedPhone,
-          firstName: 'Apple',
-          lastName: 'Reviewer',
-          email: 'reviewer@tobeque.com',
-          password: DEMO_OTP,
-          status: 'active'
-        });
-      } else {
-        let changed = false;
-        if (!user.firstName) { user.firstName = 'Apple'; changed = true; }
-        if (!user.lastName) { user.lastName = 'Reviewer'; changed = true; }
-        if (!user.email) { user.email = 'reviewer@tobeque.com'; changed = true; }
-        if (user.status === 'blocked') { user.status = 'active'; changed = true; }
-        // Keep demo OTP reusable & record activity
-        user.otpCode = DEMO_OTP;
-        user.otpExpiry = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
-        user.lastActiveAt = new Date();
-        await user.save();
-      }
+      const user = await ensureDemoUser(phone, { touchLastActive: true });
 
       const clientHeader = (req.headers['x-client-platform'] || '').toLowerCase();
       const platformBody = (req.body.platform || req.body.client || '').toLowerCase();
@@ -199,10 +168,10 @@ const verifyOtp = async (req, res, next) => {
         token,
         user: {
           id: user.id,
-          firstName: user.firstName || 'Apple',
-          lastName: user.lastName || 'Reviewer',
-          phone: String(phone).trim() === '9999999999' ? '9999999999' : (user.phone || '9999999999'),
-          email: user.email || 'reviewer@tobeque.com',
+          firstName: user.firstName || DEMO_USER_DEFAULTS.firstName,
+          lastName: user.lastName || DEMO_USER_DEFAULTS.lastName,
+          phone: String(phone).trim().startsWith('+91') ? (user.phone || normalizedPhone) : '9999999999',
+          email: user.email || DEMO_USER_DEFAULTS.email,
           status: user.status || 'active',
           address: user.address || '',
           city: user.city || '',

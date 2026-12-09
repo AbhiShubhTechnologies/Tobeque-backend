@@ -1,5 +1,6 @@
 const jwt = require('jsonwebtoken');
 const { User } = require('../models');
+const { getPhoneSearchQuery, DEMO_PHONE_LAST10 } = require('../utils/phoneUtils');
 
 // Protect route for regular users (not admins)
 const protectUser = async (req, res, next) => {
@@ -26,23 +27,9 @@ const protectUser = async (req, res, next) => {
       }
 
       if (decoded.id === 'demo_test_user_id') {
-        req.user = await User.findOne({
-          $or: [
-            { phone: '+919999999999' },
-            { phone: '9999999999' }
-          ]
-        }).select('-password -otpCode -otpExpiry');
-
-        if (!req.user) {
-          req.user = await User.create({
-            phone: '+919999999999',
-            firstName: 'Apple',
-            lastName: 'Reviewer',
-            email: 'reviewer@tobeque.com',
-            password: '123456',
-            status: 'active'
-          });
-        }
+        req.user = await User.findOne(getPhoneSearchQuery(DEMO_PHONE_LAST10)).select(
+          '-password -otpCode -otpExpiry'
+        );
       } else {
         req.user = await User.findById(decoded.id).select('-password -otpCode -otpExpiry');
       }
