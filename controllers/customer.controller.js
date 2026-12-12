@@ -1,4 +1,4 @@
-const { User, Order, AdminLog } = require('../models');
+const { User, Order, AdminLog, CustomerPromoAssignment } = require('../models');
 
 // @desc    Get List of Customers
 // @route   GET /api/customers
@@ -22,26 +22,63 @@ const getCustomers = async (req, res, next) => {
       where.status = status;
     }
 
-    if (search) {
-      const searchRegex = new RegExp(search, 'i');
-      where.$or = [
+    if (search && String(search).trim()) {
+      const trimmed = String(search).trim();
+      const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const searchRegex = new RegExp(escaped, 'i');
+      const nameParts = trimmed.split(/\s+/).filter(Boolean);
+      const orClauses = [
         { firstName: searchRegex },
         { lastName: searchRegex },
         { email: searchRegex },
         { phone: searchRegex }
       ];
+      if (nameParts.length >= 2) {
+        const firstPart = new RegExp(nameParts[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+        const lastPart = new RegExp(nameParts.slice(1).join(' ').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+        orClauses.push({ $and: [{ firstName: firstPart }, { lastName: lastPart }] });
+      }
+      where.$or = orClauses;
     }
 
     const count = await User.countDocuments(where);
     const rows = await User.find(where)
+      .select('-password -otpCode -otpExpiry')
       .limit(parseInt(limit))
       .skip(parseInt(offset))
       .sort({ [sortBy]: sortDir.toUpperCase() === 'DESC' ? -1 : 1 });
 
+    const customerIds = rows.map((r) => r._id);
+    const assignments = customerIds.length > 0
+      ? await CustomerPromoAssignment.find({ customer: { $in: customerIds } })
+          .populate('coupon', 'code type discountValue')
+          .sort({ assignedAt: -1 })
+      : [];
+
+    const assignmentsByCustomer = new Map();
+    for (const a of assignments) {
+      const key = String(a.customer);
+      if (!assignmentsByCustomer.has(key)) assignmentsByCustomer.set(key, []);
+      assignmentsByCustomer.get(key).push({
+        id: a.id,
+        status: a.status,
+        assignedAt: a.assignedAt,
+        coupon: a.coupon
+      });
+    }
+
+    const enrichedRows = rows.map((r) => {
+      const obj = r.toJSON();
+      return {
+        ...obj,
+        promoAssignments: assignmentsByCustomer.get(String(obj.id)) || []
+      };
+    });
+
     res.json({
       success: true,
       data: {
-        customers: rows,
+        customers: enrichedRows,
         pagination: {
           total: count,
           page: parseInt(page),
@@ -66,13 +103,22 @@ const getCustomerById = async (req, res, next) => {
       return res.status(404).json({ success: false, error: 'Customer not found' });
     }
 
-    // Fetch complete ordering history
-    const orders = await Order.find({ user: customer.id }).sort({ createdAt: -1 });
+    // Fetch complete ordering history and event-assigned promo codes
+    const [orders, promoAssignments] = await Promise.all([
+      Order.find({ user: customer.id }).sort({ createdAt: -1 }),
+      CustomerPromoAssignment.find({ customer: customer._id })
+        .populate('coupon', 'code type discountValue minOrderAmount maxDiscountAmount expiryDate status')
+        .populate('event', 'name eventDate status')
+        .populate('redeemedOrder', 'orderNumber totalAmount discountAmount createdAt orderStatus')
+        .populate('eventRegistration', 'firstName lastName studentName phone email otpVerified smsStatus createdAt')
+        .sort({ assignedAt: -1, createdAt: -1 })
+    ]);
 
     res.json({
       success: true,
       customer,
-      orders
+      orders,
+      promoAssignments
     });
   } catch (error) {
     next(error);

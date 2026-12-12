@@ -4,7 +4,8 @@ const EventRegistrationSchema = new mongoose.Schema({
   event: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Event',
-    required: true,
+    required: false,
+    default: null,
     index: true
   },
   eventManager: {
@@ -12,6 +13,16 @@ const EventRegistrationSchema = new mongoose.Schema({
     ref: 'EventManager',
     required: true,
     index: true
+  },
+  firstName: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  lastName: {
+    type: String,
+    trim: true,
+    default: ''
   },
   studentName: {
     type: String,

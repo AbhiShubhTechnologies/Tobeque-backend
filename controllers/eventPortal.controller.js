@@ -68,38 +68,87 @@ const splitFullName = (fullName) => {
   };
 };
 
+const getEffectiveExpiryDate = (expiryDate) => {
+  if (!expiryDate) return null;
+  const d = new Date(expiryDate);
+  if (Number.isNaN(d.getTime())) return null;
+  if (
+    d.getUTCHours() === 0 &&
+    d.getUTCMinutes() === 0 &&
+    d.getUTCSeconds() === 0 &&
+    d.getUTCMilliseconds() === 0
+  ) {
+    d.setUTCHours(23, 59, 59, 999);
+  }
+  return d;
+};
+
+const isCouponEligibleForEventForm = (coupon, now = new Date()) => {
+  if (!coupon || !coupon.status || !coupon.show_on_event_form) return false;
+  const exp = getEffectiveExpiryDate(coupon.expiryDate);
+  if (exp && exp < now) return false;
+  if (Number(coupon.usedCount || 0) >= Number(coupon.usageLimit || 0)) return false;
+  return true;
+};
+
 // Check event & coupon eligibility and return available slots if configured
 async function validateEventAndCouponForManager(eventId, couponId, managerId) {
-  if (!mongoose.Types.ObjectId.isValid(eventId) || !mongoose.Types.ObjectId.isValid(couponId)) {
-    return { valid: false, status: 400, error: 'Invalid event or promotional code ID.' };
+  if (!mongoose.Types.ObjectId.isValid(couponId)) {
+    return { valid: false, status: 400, error: 'Invalid promotional code ID.' };
   }
 
-  const event = await Event.findOne({
-    _id: eventId,
-    $or: [
-      { allowAllManagers: { $ne: false } },
-      { assignedManagers: managerId }
-    ]
-  });
+  let event = null;
+  if (eventId) {
+    if (!mongoose.Types.ObjectId.isValid(eventId)) {
+      return { valid: false, status: 400, error: 'Invalid event ID.' };
+    }
 
-  if (!event) {
-    return {
-      valid: false,
-      status: 403,
-      error: 'You are not authorized for this event or the event does not exist.'
-    };
+    event = await Event.findOne({
+      _id: eventId,
+      $or: [
+        { allowAllManagers: { $ne: false } },
+        { assignedManagers: managerId }
+      ]
+    });
+
+    if (!event) {
+      return {
+        valid: false,
+        status: 403,
+        error: 'You are not authorized for this event or the event does not exist.'
+      };
+    }
+
+    if (event.status !== 'active') {
+      return {
+        valid: false,
+        status: 400,
+        error: `This event is currently "${event.status}" and is not accepting registrations.`
+      };
+    }
+  } else {
+    event = await Event.findOne({
+      status: 'active',
+      $or: [
+        { allowAllManagers: { $ne: false } },
+        { assignedManagers: managerId }
+      ]
+    }).sort({ eventDate: 1, createdAt: -1 });
+
+    if (!event) {
+      const anyActiveEventExists = await Event.exists({ status: 'active' });
+      if (anyActiveEventExists) {
+        return {
+          valid: false,
+          status: 403,
+          error: 'You are not authorized for any active event.'
+        };
+      }
+    }
   }
 
-  if (event.status !== 'active') {
-    return {
-      valid: false,
-      status: 400,
-      error: `This event is currently "${event.status}" and is not accepting registrations.`
-    };
-  }
-
-  // Check overall event registration limit
-  if (event.registrationLimit && event.registrationLimit > 0) {
+  // Check overall event registration limit if linked to an event
+  if (event && event.registrationLimit && event.registrationLimit > 0) {
     const verifiedCount = await EventRegistration.countDocuments({
       event: event._id,
       otpVerified: true
@@ -113,15 +162,6 @@ async function validateEventAndCouponForManager(eventId, couponId, managerId) {
     }
   }
 
-  const belongsToEvent = (event.promoCodes || []).some((id) => String(id) === String(couponId));
-  if (!belongsToEvent) {
-    return {
-      valid: false,
-      status: 400,
-      error: 'The selected promotional code is not configured for this event.'
-    };
-  }
-
   const now = new Date();
   const coupon = await Coupon.findById(couponId);
   if (!coupon || !coupon.status || !coupon.show_on_event_form) {
@@ -132,7 +172,8 @@ async function validateEventAndCouponForManager(eventId, couponId, managerId) {
     };
   }
 
-  if (coupon.expiryDate && new Date(coupon.expiryDate) < now) {
+  const effectiveExpiry = getEffectiveExpiryDate(coupon.expiryDate);
+  if (effectiveExpiry && effectiveExpiry < now) {
     return {
       valid: false,
       status: 400,
@@ -140,7 +181,7 @@ async function validateEventAndCouponForManager(eventId, couponId, managerId) {
     };
   }
 
-  if (coupon.usedCount >= coupon.usageLimit) {
+  if (Number(coupon.usedCount || 0) >= Number(coupon.usageLimit || 0)) {
     return {
       valid: false,
       status: 400,
@@ -149,58 +190,84 @@ async function validateEventAndCouponForManager(eventId, couponId, managerId) {
   }
 
   // Check event-specific promo assignment limit if configured
-  const eventLimitEntry = (event.promoAssignmentLimits || []).find(
-    (entry) => String(entry.couponId) === String(coupon._id)
-  );
-  if (eventLimitEntry && eventLimitEntry.limit > 0) {
-    const assignedInEvent = await CustomerPromoAssignment.countDocuments({
-      event: event._id,
-      coupon: coupon._id
-    });
-    if (assignedInEvent >= eventLimitEntry.limit) {
-      return {
-        valid: false,
-        status: 400,
-        error: `Promotional code ${coupon.code} has reached its assignment limit for this event.`
-      };
+  if (event) {
+    const eventLimitEntry = (event.promoAssignmentLimits || []).find(
+      (entry) => String(entry.couponId) === String(coupon._id)
+    );
+    if (eventLimitEntry && eventLimitEntry.limit > 0) {
+      const assignedInEvent = await CustomerPromoAssignment.countDocuments({
+        event: event._id,
+        coupon: coupon._id
+      });
+      if (assignedInEvent >= eventLimitEntry.limit) {
+        return {
+          valid: false,
+          status: 400,
+          error: `Promotional code ${coupon.code} has reached its assignment limit for this event.`
+        };
+      }
     }
   }
 
   return { valid: true, event, coupon };
 }
 
-// @desc    Get active events assigned to the authenticated Event Manager
+// @desc    Get active events and eligible event-form promo codes for the authenticated Event Manager
 // @route   GET /api/event-portal/events
 // @access  Private (Event Manager)
 const getManagerEvents = async (req, res, next) => {
   try {
     const now = new Date();
-    const events = await Event.find({
-      status: 'active',
-      $or: [
-        { allowAllManagers: { $ne: false } },
-        { assignedManagers: req.eventManager._id }
-      ]
-    })
-      .populate('promoCodes')
-      .sort({ eventDate: 1, createdAt: -1 });
+    const [events, allFlaggedCoupons, anyActiveEventExists] = await Promise.all([
+      Event.find({
+        status: 'active',
+        $or: [
+          { allowAllManagers: { $ne: false } },
+          { assignedManagers: req.eventManager._id }
+        ]
+      })
+        .populate('promoCodes')
+        .sort({ eventDate: 1, createdAt: -1 }),
+      Coupon.find({
+        status: true,
+        show_on_event_form: true
+      }).sort({ createdAt: -1 }),
+      Event.exists({ status: 'active' })
+    ]);
+
+    const globalEligibleCoupons = allFlaggedCoupons.filter((c) => isCouponEligibleForEventForm(c, now));
 
     const eventIds = events.map((e) => e._id);
-    const [regCounts, promoCounts] = await Promise.all([
-      EventRegistration.aggregate([
-        { $match: { event: { $in: eventIds }, otpVerified: true } },
-        { $group: { _id: '$event', count: { $sum: 1 } } }
-      ]),
-      CustomerPromoAssignment.aggregate([
-        { $match: { event: { $in: eventIds } } },
-        { $group: { _id: { event: '$event', coupon: '$coupon' }, count: { $sum: 1 } } }
-      ])
-    ]);
+    const [regCounts, promoCounts] = eventIds.length > 0
+      ? await Promise.all([
+          EventRegistration.aggregate([
+            { $match: { event: { $in: eventIds }, otpVerified: true } },
+            { $group: { _id: '$event', count: { $sum: 1 } } }
+          ]),
+          CustomerPromoAssignment.aggregate([
+            { $match: { event: { $in: eventIds } } },
+            { $group: { _id: { event: '$event', coupon: '$coupon' }, count: { $sum: 1 } } }
+          ])
+        ])
+      : [[], []];
 
     const regCountMap = new Map(regCounts.map((r) => [String(r._id), r.count]));
     const promoCountMap = new Map(
       promoCounts.map((p) => [`${p._id.event}:${p._id.coupon}`, p.count])
     );
+
+    const formatPromo = (c, cap = null, usedInEvent = 0) => ({
+      id: c.id,
+      code: c.code,
+      type: c.type,
+      discountValue: c.discountValue,
+      minOrderAmount: c.minOrderAmount,
+      maxDiscountAmount: c.maxDiscountAmount,
+      expiryDate: c.expiryDate,
+      freeShipping: c.freeShipping,
+      discountLabel: formatDiscountLabel(c),
+      availableSlots: cap ? Math.max(0, cap - usedInEvent) : null
+    });
 
     const formatted = events.map((ev) => {
       const regCount = regCountMap.get(String(ev._id)) || 0;
@@ -208,15 +275,20 @@ const getManagerEvents = async (req, res, next) => {
         (ev.promoAssignmentLimits || []).map((l) => [String(l.couponId), l.limit])
       );
 
-      const eligiblePromos = (ev.promoCodes || [])
-        .filter(
-          (c) =>
-            c &&
-            c.status &&
-            c.show_on_event_form &&
-            (!c.expiryDate || new Date(c.expiryDate) >= now) &&
-            c.usedCount < c.usageLimit
-        )
+      // Merge event-specific promoCodes and all coupons marked "Show on Event Registration Form"
+      const mergedMap = new Map();
+      (ev.promoCodes || []).forEach((c) => {
+        if (isCouponEligibleForEventForm(c, now)) {
+          mergedMap.set(String(c._id), c);
+        }
+      });
+      globalEligibleCoupons.forEach((c) => {
+        if (!mergedMap.has(String(c._id))) {
+          mergedMap.set(String(c._id), c);
+        }
+      });
+
+      const eligiblePromos = Array.from(mergedMap.values())
         .filter((c) => {
           const cap = limitMap.get(String(c._id));
           if (!cap) return true;
@@ -226,18 +298,7 @@ const getManagerEvents = async (req, res, next) => {
         .map((c) => {
           const cap = limitMap.get(String(c._id));
           const usedInEvent = promoCountMap.get(`${ev._id}:${c._id}`) || 0;
-          return {
-            id: c.id,
-            code: c.code,
-            type: c.type,
-            discountValue: c.discountValue,
-            minOrderAmount: c.minOrderAmount,
-            maxDiscountAmount: c.maxDiscountAmount,
-            expiryDate: c.expiryDate,
-            freeShipping: c.freeShipping,
-            discountLabel: formatDiscountLabel(c),
-            availableSlots: cap ? Math.max(0, cap - usedInEvent) : null
-          };
+          return formatPromo(c, cap, usedInEvent);
         });
 
       return {
@@ -252,9 +313,19 @@ const getManagerEvents = async (req, res, next) => {
       };
     });
 
+    const canRegisterWithoutEvent = formatted.length === 0 && !anyActiveEventExists;
+    const topLevelPromoCodes =
+      formatted.length > 0
+        ? formatted[0].promoCodes
+        : canRegisterWithoutEvent
+        ? globalEligibleCoupons.map((c) => formatPromo(c))
+        : [];
+
     res.json({
       success: true,
-      events: formatted
+      events: formatted,
+      promoCodes: topLevelPromoCodes,
+      canRegisterWithoutEvent
     });
   } catch (error) {
     next(error);
@@ -266,10 +337,30 @@ const getManagerEvents = async (req, res, next) => {
 // @access  Private (Event Manager)
 const sendEventRegistrationOtp = async (req, res, next) => {
   try {
-    const { eventId, couponId, studentName, phone, email } = req.body;
+    const { eventId, couponId, firstName, lastName, studentName, phone, email } = req.body;
 
-    if (!studentName || String(studentName).trim().length < 2) {
-      return res.status(400).json({ success: false, error: 'Student full name is required.' });
+    let resolvedFirstName = '';
+    let resolvedLastName = '';
+    let resolvedStudentName = '';
+
+    if (firstName !== undefined || lastName !== undefined) {
+      resolvedFirstName = String(firstName || '').trim();
+      resolvedLastName = String(lastName || '').trim();
+      if (!resolvedFirstName) {
+        return res.status(400).json({ success: false, error: 'First name is required.' });
+      }
+      if (!resolvedLastName) {
+        return res.status(400).json({ success: false, error: 'Last name is required.' });
+      }
+      resolvedStudentName = `${resolvedFirstName} ${resolvedLastName}`.trim();
+    } else {
+      resolvedStudentName = String(studentName || '').trim();
+      if (resolvedStudentName.length < 2) {
+        return res.status(400).json({ success: false, error: 'First name and last name are required.' });
+      }
+      const split = splitFullName(resolvedStudentName);
+      resolvedFirstName = split.firstName;
+      resolvedLastName = split.lastName;
     }
 
     const normalizedPhone = normalizePhone(phone);
@@ -324,9 +415,11 @@ const sendEventRegistrationOtp = async (req, res, next) => {
 
     const registration = await EventRegistration.create({
       _id: registrationId,
-      event: event._id,
+      event: event ? event._id : null,
       eventManager: req.eventManager._id,
-      studentName: String(studentName).trim(),
+      firstName: resolvedFirstName,
+      lastName: resolvedLastName,
+      studentName: resolvedStudentName,
       phone: normalizedPhone,
       email: String(email).trim().toLowerCase(),
       coupon: coupon._id,
@@ -488,6 +581,9 @@ const verifyEventRegistrationOtp = async (req, res, next) => {
 
     // Identify existing customer by verified mobile number or create a new customer
     let customer = await User.findOne(getPhoneSearchQuery(registration.phone));
+    const fallbackSplit = splitFullName(registration.studentName);
+    const resolvedFirstName = (registration.firstName || '').trim() || fallbackSplit.firstName;
+    const resolvedLastName = (registration.lastName || '').trim() || fallbackSplit.lastName;
 
     if (customer) {
       if (customer.status === 'blocked') {
@@ -496,7 +592,7 @@ const verifyEventRegistrationOtp = async (req, res, next) => {
           error: 'This customer account is blocked and cannot receive rewards.'
         });
       }
-      // Confirm mobile verification without overwriting existing profile details
+      // Confirm mobile verification and populate missing profile fields without overwriting existing ones
       let dirty = false;
       if (!customer.phoneVerified) {
         customer.phoneVerified = true;
@@ -506,10 +602,26 @@ const verifyEventRegistrationOtp = async (req, res, next) => {
         customer.phone = registration.phone;
         dirty = true;
       }
+      if (!customer.firstName && resolvedFirstName) {
+        customer.firstName = resolvedFirstName;
+        dirty = true;
+      }
+      if (!customer.lastName && resolvedLastName) {
+        customer.lastName = resolvedLastName;
+        dirty = true;
+      }
+      if (!customer.email && registration.email) {
+        const emailOwner = await User.findOne({
+          email: registration.email,
+          _id: { $ne: customer._id }
+        }).select('_id');
+        if (!emailOwner) {
+          customer.email = registration.email;
+          dirty = true;
+        }
+      }
       if (dirty) await customer.save();
     } else {
-      const { firstName, lastName } = splitFullName(registration.studentName);
-
       // Safely handle email conflicts: never merge on unverified email
       let safeEmail = registration.email;
       if (safeEmail) {
@@ -520,8 +632,8 @@ const verifyEventRegistrationOtp = async (req, res, next) => {
       }
 
       customer = await User.create({
-        firstName,
-        lastName,
+        firstName: resolvedFirstName,
+        lastName: resolvedLastName,
         phone: registration.phone,
         phoneVerified: true,
         ...(safeEmail ? { email: safeEmail } : {}),
@@ -551,7 +663,7 @@ const verifyEventRegistrationOtp = async (req, res, next) => {
       assignment = await CustomerPromoAssignment.create({
         customer: customer._id,
         coupon: coupon._id,
-        event: event._id,
+        event: event ? event._id : null,
         eventRegistration: registration._id,
         status: 'unused',
         assignedAt: new Date()
@@ -598,10 +710,12 @@ const verifyEventRegistrationOtp = async (req, res, next) => {
       message: 'Congratulations! Registration Completed Successfully.',
       registration: {
         registrationId: registration.id,
+        firstName: resolvedFirstName,
+        lastName: resolvedLastName,
         studentName: registration.studentName,
         phone: registration.phone,
         email: registration.email,
-        eventName: event.name,
+        eventName: event ? event.name : '',
         promoCode: coupon.code,
         discountLabel,
         assignmentStatus: assignment.status,

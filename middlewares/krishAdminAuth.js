@@ -107,4 +107,60 @@ const protectSuperadminOrKrishAdmin = async (req, res, next) => {
   }
 };
 
-module.exports = { protectKrishAdmin, protectSuperadminOrKrishAdmin };
+/**
+ * Allows an authenticated Admin Panel user (superadmin/manager/editor)
+ * or an authenticated Krish Admin to access Event Management routes.
+ */
+const protectAdminOrKrishAdmin = async (req, res, next) => {
+  let token;
+
+  if (
+    req.headers.authorization &&
+    req.headers.authorization.startsWith('Bearer ')
+  ) {
+    token = req.headers.authorization.split(' ')[1];
+  }
+
+  if (!token) {
+    return res.status(401).json({
+      success: false,
+      error: 'Not authorized, no token provided'
+    });
+  }
+
+  try {
+    const decoded = jwt.verify(
+      token,
+      process.env.JWT_SECRET || 'supersecretjwtsecretkeyshouldbecomplex39284'
+    );
+
+    if (decoded.type === 'krish_admin') {
+      req.krishAdmin = { role: 'krish_admin' };
+      return next();
+    }
+
+    if (decoded.id && !decoded.type) {
+      const admin = await Admin.findById(decoded.id).select('-password');
+      if (!admin) {
+        return res.status(401).json({ success: false, error: 'Not authorized, admin user not found' });
+      }
+      if (!admin.status) {
+        return res.status(403).json({ success: false, error: 'Your account has been deactivated' });
+      }
+      req.admin = admin;
+      return next();
+    }
+
+    return res.status(403).json({
+      success: false,
+      error: 'Access denied. Admin or Event Admin authorization required.'
+    });
+  } catch (error) {
+    return res.status(401).json({
+      success: false,
+      error: 'Not authorized, token failed or expired'
+    });
+  }
+};
+
+module.exports = { protectKrishAdmin, protectSuperadminOrKrishAdmin, protectAdminOrKrishAdmin };

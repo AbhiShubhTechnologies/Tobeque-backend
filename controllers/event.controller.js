@@ -27,9 +27,17 @@ async function validateEventPromoIds(promoIds = []) {
     return { valid: false, error: 'One or more selected promotional codes could not be found.' };
   }
 
-  const ineligible = coupons.filter(
-    (c) => !c.status || !c.show_on_event_form || (c.expiryDate && new Date(c.expiryDate) < now) || c.usedCount >= c.usageLimit
-  );
+  const ineligible = coupons.filter((c) => {
+    let expired = false;
+    if (c.expiryDate) {
+      const exp = new Date(c.expiryDate);
+      if (exp.getUTCHours() === 0 && exp.getUTCMinutes() === 0 && exp.getUTCSeconds() === 0 && exp.getUTCMilliseconds() === 0) {
+        exp.setUTCHours(23, 59, 59, 999);
+      }
+      expired = exp < now;
+    }
+    return !c.status || !c.show_on_event_form || expired || c.usedCount >= c.usageLimit;
+  });
 
   if (ineligible.length > 0) {
     const codes = ineligible.map((c) => c.code).join(', ');
@@ -261,7 +269,7 @@ const updateEvent = async (req, res, next) => {
       event.promoAssignmentLimits = sanitizePromoLimits(promoAssignmentLimits, finalPromoIds);
     }
 
-    event.updatedBy = req.admin.id;
+    event.updatedBy = req.admin?.id || null;
     await event.save();
 
     await AdminLog.create({
@@ -302,7 +310,7 @@ const updateEventStatus = async (req, res, next) => {
     }
 
     event.status = status;
-    event.updatedBy = req.admin.id;
+    event.updatedBy = req.admin?.id || null;
     await event.save();
 
     await AdminLog.create({
@@ -399,17 +407,22 @@ const getEventParticipants = async (req, res, next) => {
     }
     if (search && String(search).trim()) {
       const regex = new RegExp(String(search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      const matchingCoupons = await Coupon.find({ code: regex }).select('_id');
+      const couponIds = matchingCoupons.map((c) => c._id);
       match.$or = [
+        { firstName: regex },
+        { lastName: regex },
         { studentName: regex },
         { phone: regex },
-        { email: regex }
+        { email: regex },
+        ...(couponIds.length > 0 ? [{ coupon: { $in: couponIds } }] : [])
       ];
     }
 
     const registrations = await EventRegistration.find(match)
       .populate('event', 'name eventDate status')
       .populate('eventManager', 'name username email')
-      .populate('coupon', 'code type discountValue')
+      .populate('coupon', 'code type discountValue minOrderAmount maxDiscountAmount expiryDate')
       .populate('customer', 'firstName lastName phone email')
       .populate({
         path: 'assignment',
@@ -453,26 +466,34 @@ const getEventParticipants = async (req, res, next) => {
       }
     );
 
-    const participants = filtered.map((reg) => ({
-      id: reg.id,
-      studentName: reg.studentName,
-      phone: reg.phone,
-      email: reg.email,
-      event: reg.event,
-      eventManager: reg.eventManager,
-      coupon: reg.coupon,
-      customer: reg.customer,
-      otpVerified: reg.otpVerified,
-      otpVerifiedAt: reg.otpVerifiedAt,
-      registrationStatus: reg.status,
-      assignmentStatus: reg.assignment ? reg.assignment.status : 'unassigned',
-      assignedAt: reg.assignment?.assignedAt || null,
-      redeemedAt: reg.assignment?.redeemedAt || null,
-      redeemedOrder: reg.assignment?.redeemedOrder || null,
-      smsStatus: reg.smsStatus,
-      smsError: reg.smsError,
-      createdAt: reg.createdAt
-    }));
+    const participants = filtered.map((reg) => {
+      const nameParts = String(reg.studentName || '').trim().split(/\s+/).filter(Boolean);
+      const firstName = reg.firstName || reg.customer?.firstName || nameParts[0] || '';
+      const lastName = reg.lastName || reg.customer?.lastName || nameParts.slice(1).join(' ') || '';
+
+      return {
+        id: reg.id,
+        firstName,
+        lastName,
+        studentName: reg.studentName || `${firstName} ${lastName}`.trim(),
+        phone: reg.phone,
+        email: reg.email,
+        event: reg.event,
+        eventManager: reg.eventManager,
+        coupon: reg.coupon,
+        customer: reg.customer,
+        otpVerified: reg.otpVerified,
+        otpVerifiedAt: reg.otpVerifiedAt,
+        registrationStatus: reg.status,
+        assignmentStatus: reg.assignment ? reg.assignment.status : 'unassigned',
+        assignedAt: reg.assignment?.assignedAt || null,
+        redeemedAt: reg.assignment?.redeemedAt || null,
+        redeemedOrder: reg.assignment?.redeemedOrder || null,
+        smsStatus: reg.smsStatus,
+        smsError: reg.smsError,
+        createdAt: reg.createdAt
+      };
+    });
 
     res.json({
       success: true,

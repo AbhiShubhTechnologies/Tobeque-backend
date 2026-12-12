@@ -16,7 +16,8 @@ const CustomerPromoAssignmentSchema = new mongoose.Schema({
   event: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Event',
-    required: true,
+    required: false,
+    default: null,
     index: true
   },
   eventRegistration: {

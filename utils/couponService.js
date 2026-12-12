@@ -58,8 +58,19 @@ async function validateCouponForCustomer({ code, subtotal, customer }) {
     throw createCouponError(400, 'This coupon is not active yet');
   }
 
-  if (coupon.expiryDate && new Date(coupon.expiryDate) < now) {
-    throw createCouponError(400, 'This coupon has expired');
+  if (coupon.expiryDate) {
+    const effectiveExpiry = new Date(coupon.expiryDate);
+    if (
+      effectiveExpiry.getUTCHours() === 0 &&
+      effectiveExpiry.getUTCMinutes() === 0 &&
+      effectiveExpiry.getUTCSeconds() === 0 &&
+      effectiveExpiry.getUTCMilliseconds() === 0
+    ) {
+      effectiveExpiry.setUTCHours(23, 59, 59, 999);
+    }
+    if (effectiveExpiry < now) {
+      throw createCouponError(400, 'This coupon has expired');
+    }
   }
 
   if (coupon.usedCount >= coupon.usageLimit) {

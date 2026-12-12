@@ -20,11 +20,11 @@ const getCoupons = async (req, res, next) => {
 // @access  Private (Admin)
 const getEventEligibleCoupons = async (req, res, next) => {
   try {
-    const now = new Date();
+    const startOfToday = new Date(); startOfToday.setUTCHours(0, 0, 0, 0);
     const coupons = await Coupon.find({
       status: true,
       show_on_event_form: true,
-      expiryDate: { $gte: now },
+      expiryDate: { $gte: startOfToday },
       $expr: { $lt: ['$usedCount', '$usageLimit'] }
     }).sort({ createdAt: -1 });
 
