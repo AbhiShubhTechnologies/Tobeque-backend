@@ -9,7 +9,8 @@ const {
   updateEvent,
   updateEventStatus,
   deleteEvent,
-  getEventParticipants
+  getEventParticipants,
+  deleteEventParticipant
 } = require('../controllers/event.controller');
 const { getEventManagers } = require('../controllers/eventManagerAuth.controller');
 const {
@@ -37,6 +38,7 @@ router.get('/me', getKrishAdminSession);
 // Event Management & Participant Reporting
 router.get('/events', getEvents);
 router.get('/events/participants', getEventParticipants);
+router.delete('/events/participants/:id', deleteEventParticipant);
 router.post('/events', createEvent);
 router.put('/events/:id', updateEvent);
 router.put('/events/:id/status', updateEventStatus);

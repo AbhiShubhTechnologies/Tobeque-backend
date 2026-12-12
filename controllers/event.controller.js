@@ -505,11 +505,55 @@ const getEventParticipants = async (req, res, next) => {
   }
 };
 
+// @desc    Remove a user from event registration and revoke/remove their assigned promo code (Krish Admin only)
+// @route   DELETE /api/krish-admin/events/participants/:id
+// @access  Private (Krish Admin)
+const deleteEventParticipant = async (req, res, next) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, error: 'Invalid participant registration ID.' });
+    }
+
+    const registration = await EventRegistration.findById(req.params.id);
+    if (!registration) {
+      return res.status(404).json({ success: false, error: 'Event registration not found.' });
+    }
+
+    const assignmentFilters = [{ eventRegistration: registration._id }];
+    if (registration.assignment) {
+      assignmentFilters.push({ _id: registration.assignment });
+    }
+
+    const deletedAssignments = await CustomerPromoAssignment.deleteMany({
+      $or: assignmentFilters
+    });
+
+    await registration.deleteOne();
+
+    await AdminLog.create({
+      adminId: req.admin?.id || null,
+      actorType: req.admin ? 'admin' : 'krish_admin',
+      action: `Removed user from event registration: ${registration.studentName} (${registration.phone}), removed ${deletedAssignments.deletedCount || 0} promo assignment(s)`,
+      entityType: 'event_registration',
+      entityId: req.params.id,
+      ipAddress: req.ip
+    });
+
+    res.json({
+      success: true,
+      message: 'User removed from the event registration and assigned promo code revoked.'
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
   getEvents,
   createEvent,
   updateEvent,
   updateEventStatus,
   deleteEvent,
-  getEventParticipants
+  getEventParticipants,
+  deleteEventParticipant
 };

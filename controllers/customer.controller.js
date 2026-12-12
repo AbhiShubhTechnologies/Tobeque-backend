@@ -1,4 +1,5 @@
-const { User, Order, AdminLog, CustomerPromoAssignment } = require('../models');
+const { User, Order, AdminLog, CustomerPromoAssignment, EventRegistration } = require('../models');
+const { getPhoneSearchQuery } = require('../utils/phoneUtils');
 
 // @desc    Get List of Customers
 // @route   GET /api/customers
@@ -178,11 +179,21 @@ const deleteCustomer = async (req, res, next) => {
       return res.status(404).json({ success: false, error: 'Customer not found' });
     }
 
+    // Remove all assigned event promo codes and event registration records for this customer
+    const regFilter = customer.phone
+      ? { $or: [{ customer: customer._id }, getPhoneSearchQuery(customer.phone)] }
+      : { customer: customer._id };
+
+    const [promoDeleteRes, regDeleteRes] = await Promise.all([
+      CustomerPromoAssignment.deleteMany({ customer: customer._id }),
+      EventRegistration.deleteMany(regFilter)
+    ]);
+
     await User.findByIdAndDelete(id);
 
     await AdminLog.create({
       adminId: req.admin.id,
-      action: `Deleted customer ${customer.email}`,
+      action: `Deleted customer ${customer.email || customer.phone || id} (removed ${regDeleteRes.deletedCount || 0} event registration(s) and ${promoDeleteRes.deletedCount || 0} promo assignment(s))`,
       entityType: 'customer',
       entityId: id,
       ipAddress: req.ip
@@ -190,7 +201,7 @@ const deleteCustomer = async (req, res, next) => {
 
     res.json({
       success: true,
-      message: 'Customer deleted successfully'
+      message: 'Customer, event registrations, and assigned promo codes deleted successfully'
     });
   } catch (error) {
     next(error);

@@ -8,15 +8,13 @@ const {
   deleteEvent,
   getEventParticipants
 } = require('../controllers/event.controller');
-const { protectAdminOrKrishAdmin } = require('../middlewares/krishAdminAuth');
+const { protectKrishAdmin, protectAdminOrKrishAdmin } = require('../middlewares/krishAdminAuth');
 
-router.use(protectAdminOrKrishAdmin);
-
-router.get('/', getEvents);
-router.get('/participants', getEventParticipants);
-router.post('/', createEvent);
-router.put('/:id', updateEvent);
-router.put('/:id/status', updateEventStatus);
-router.delete('/:id', deleteEvent);
+router.get('/', protectAdminOrKrishAdmin, getEvents);
+router.get('/participants', protectAdminOrKrishAdmin, getEventParticipants);
+router.post('/', protectKrishAdmin, createEvent);
+router.put('/:id', protectKrishAdmin, updateEvent);
+router.put('/:id/status', protectKrishAdmin, updateEventStatus);
+router.delete('/:id', protectKrishAdmin, deleteEvent);
 
 module.exports = router;
