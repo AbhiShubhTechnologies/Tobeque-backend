@@ -1,5 +1,5 @@
 const jwt = require('jsonwebtoken');
-const { User, Order, OrderItem, Product, Coupon } = require('../models');
+const { User, Order, OrderItem, Product, Coupon, CustomerPromoAssignment } = require('../models');
 const { sendOrderConfirmationEmail } = require('../utils/emailService');
 const { sendOtpViaSMS } = require('../utils/smsService');
 const Razorpay = require('razorpay');
@@ -951,6 +951,43 @@ const updateFcmToken = async (req, res, next) => {
   }
 };
 
+// @desc    Get promo coupons assigned to the logged-in user (e.g. via event registration)
+// @route   GET /api/user-auth/assigned-coupons
+// @access  Private (user)
+const getUserAssignedCoupons = async (req, res, next) => {
+  try {
+    const assignments = await CustomerPromoAssignment.find({ customer: req.user.id })
+      .populate('coupon', 'code type discountValue minOrderAmount maxDiscountAmount expiryDate status freeShipping')
+      .populate('redeemedOrder', 'orderNumber createdAt')
+      .sort({ assignedAt: -1, createdAt: -1 });
+
+    const coupons = assignments
+      .filter((a) => a.coupon)
+      .map((a) => ({
+        id: a.id,
+        status: a.status,
+        assignedAt: a.assignedAt,
+        redeemedAt: a.redeemedAt,
+        redeemedOrder: a.redeemedOrder || null,
+        coupon: {
+          id: a.coupon.id,
+          code: a.coupon.code,
+          type: a.coupon.type,
+          discountValue: a.coupon.discountValue,
+          minOrderAmount: a.coupon.minOrderAmount,
+          maxDiscountAmount: a.coupon.maxDiscountAmount ?? null,
+          expiryDate: a.coupon.expiryDate,
+          status: Boolean(a.coupon.status),
+          freeShipping: Boolean(a.coupon.freeShipping)
+        }
+      }));
+
+    res.json({ success: true, coupons });
+  } catch (error) {
+    next(error);
+  }
+};
+
 // @desc    Remove FCM Token on logout
 // @route   DELETE /api/user-auth/fcm-token
 // @access  Private (user)
@@ -969,6 +1006,7 @@ module.exports = {
   validateCoupon,
   getUserProfile,
   getUserOrders,
+  getUserAssignedCoupons,
   updateUserProfile,
   createOrder,
   uploadProfilePhoto,

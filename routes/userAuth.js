@@ -6,6 +6,7 @@ const {
   validateCoupon,
   getUserProfile,
   getUserOrders,
+  getUserAssignedCoupons,
   updateUserProfile,
   createOrder,
   uploadProfilePhoto,
@@ -28,6 +29,7 @@ router.get('/razorpay/config', getRazorpayConfig);
 router.get('/profile', protectUser, getUserProfile);
 router.put('/profile', protectUser, updateUserProfile);
 router.get('/orders', protectUser, getUserOrders);
+router.get('/assigned-coupons', protectUser, getUserAssignedCoupons);
 router.post('/orders', protectUser, createOrder);
 router.post('/profile/photo', protectUser, upload.single('photo'), uploadProfilePhoto);
 router.post('/razorpay/create-order', protectUser, createRazorpayOrder);

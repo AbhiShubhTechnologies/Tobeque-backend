@@ -8,31 +8,12 @@ const {
   CustomerPromoAssignment
 } = require('../models');
 const { sendOtpViaSMS, sendEventConfirmationSMS } = require('../utils/smsService');
+const { normalizePhone, getPhoneSearchQuery } = require('../utils/phoneUtils');
 
 const OTP_EXPIRY_MINUTES = 10;
 const OTP_RESEND_COOLDOWN_SECONDS = 30;
 const MAX_OTP_VERIFY_ATTEMPTS = 5;
 const MAX_OTP_RESENDS = 5;
-
-const normalizePhone = (p) => {
-  if (!p) return '';
-  const digits = String(p).replace(/\D/g, '');
-  const last10 = digits.slice(-10);
-  return last10.length === 10 ? `+91${last10}` : '';
-};
-
-const getPhoneSearchQuery = (p) => {
-  const digits = String(p).replace(/\D/g, '');
-  const last10 = digits.slice(-10);
-  if (!last10) return { phone: String(p).trim() };
-  return {
-    $or: [
-      { phone: `+91${last10}` },
-      { phone: last10 },
-      { phone: String(p).trim() }
-    ]
-  };
-};
 
 const isValidEmail = (email) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || '').trim());
 
@@ -349,14 +330,11 @@ const sendEventRegistrationOtp = async (req, res, next) => {
       if (!resolvedFirstName) {
         return res.status(400).json({ success: false, error: 'First name is required.' });
       }
-      if (!resolvedLastName) {
-        return res.status(400).json({ success: false, error: 'Last name is required.' });
-      }
       resolvedStudentName = `${resolvedFirstName} ${resolvedLastName}`.trim();
     } else {
       resolvedStudentName = String(studentName || '').trim();
-      if (resolvedStudentName.length < 2) {
-        return res.status(400).json({ success: false, error: 'First name and last name are required.' });
+      if (resolvedStudentName.length < 1) {
+        return res.status(400).json({ success: false, error: 'First name is required.' });
       }
       const split = splitFullName(resolvedStudentName);
       resolvedFirstName = split.firstName;
@@ -364,7 +342,7 @@ const sendEventRegistrationOtp = async (req, res, next) => {
     }
 
     const normalizedPhone = normalizePhone(phone);
-    if (!normalizedPhone) {
+    if (!normalizedPhone || !/^\+91\d{10}$/.test(normalizedPhone)) {
       return res.status(400).json({
         success: false,
         error: 'Please enter a valid 10-digit mobile number.'
@@ -378,15 +356,24 @@ const sendEventRegistrationOtp = async (req, res, next) => {
       });
     }
 
-    const check = await validateEventAndCouponForManager(eventId, couponId, req.eventManager._id);
-    if (!check.valid) {
-      return res.status(check.status).json({ success: false, error: check.error });
+    const phoneQuery = getPhoneSearchQuery(normalizedPhone);
+
+    // Check if user is already registered (in event registrations or as a registered customer)
+    const [existingEventRegistration, existingCustomer] = await Promise.all([
+      EventRegistration.findOne({
+        ...phoneQuery,
+        $or: [{ otpVerified: true }, { status: 'completed' }]
+      }),
+      User.findOne(phoneQuery)
+    ]);
+
+    if (existingEventRegistration) {
+      return res.status(409).json({
+        success: false,
+        error: `User with this mobile number (${normalizedPhone}) is already registered.`
+      });
     }
 
-    const { event, coupon } = check;
-
-    // Check if an existing customer with this phone already received this promo code
-    const existingCustomer = await User.findOne(getPhoneSearchQuery(normalizedPhone));
     if (existingCustomer) {
       if (existingCustomer.status === 'blocked') {
         return res.status(403).json({
@@ -395,6 +382,28 @@ const sendEventRegistrationOtp = async (req, res, next) => {
         });
       }
 
+      const isRegisteredCustomer = Boolean(
+        existingCustomer.phoneVerified ||
+        (existingCustomer.firstName && existingCustomer.firstName.trim()) ||
+        (existingCustomer.email && existingCustomer.email.trim())
+      );
+
+      if (isRegisteredCustomer) {
+        return res.status(409).json({
+          success: false,
+          error: `User with this mobile number (${normalizedPhone}) is already registered.`
+        });
+      }
+    }
+
+    const check = await validateEventAndCouponForManager(eventId, couponId, req.eventManager._id);
+    if (!check.valid) {
+      return res.status(check.status).json({ success: false, error: check.error });
+    }
+
+    const { event, coupon } = check;
+
+    if (existingCustomer) {
       const existingAssignment = await CustomerPromoAssignment.findOne({
         customer: existingCustomer._id,
         coupon: coupon._id
@@ -403,7 +412,7 @@ const sendEventRegistrationOtp = async (req, res, next) => {
       if (existingAssignment) {
         return res.status(409).json({
           success: false,
-          error: `Customer (${normalizedPhone}) already has promo code ${coupon.code} (${existingAssignment.status}). Duplicate assignments for the same promo code are not permitted.`
+          error: `User with this mobile number (${normalizedPhone}) is already registered with promo code ${coupon.code}.`
         });
       }
     }
@@ -579,8 +588,26 @@ const verifyEventRegistrationOtp = async (req, res, next) => {
     }
     const { event, coupon } = check;
 
+    // Prevent duplicate registrations or duplicate customer records at OTP verification time too
+    const phoneQuery = getPhoneSearchQuery(registration.phone);
+    const alreadyCompletedReg = await EventRegistration.findOne({
+      _id: { $ne: registration._id },
+      ...phoneQuery,
+      $or: [{ otpVerified: true }, { status: 'completed' }]
+    });
+
+    if (alreadyCompletedReg) {
+      registration.status = 'cancelled';
+      registration.otpHash = 'VERIFIED_SINGLE_USE';
+      await registration.save();
+      return res.status(409).json({
+        success: false,
+        error: `User with this mobile number (${registration.phone}) is already registered.`
+      });
+    }
+
     // Identify existing customer by verified mobile number or create a new customer
-    let customer = await User.findOne(getPhoneSearchQuery(registration.phone));
+    let customer = await User.findOne(phoneQuery);
     const fallbackSplit = splitFullName(registration.studentName);
     const resolvedFirstName = (registration.firstName || '').trim() || fallbackSplit.firstName;
     const resolvedLastName = (registration.lastName || '').trim() || fallbackSplit.lastName;
@@ -592,13 +619,13 @@ const verifyEventRegistrationOtp = async (req, res, next) => {
           error: 'This customer account is blocked and cannot receive rewards.'
         });
       }
-      // Confirm mobile verification and populate missing profile fields without overwriting existing ones
+      // Normalize phone and populate missing profile fields without creating a duplicate user
       let dirty = false;
       if (!customer.phoneVerified) {
         customer.phoneVerified = true;
         dirty = true;
       }
-      if (!customer.phone) {
+      if (customer.phone !== registration.phone) {
         customer.phone = registration.phone;
         dirty = true;
       }

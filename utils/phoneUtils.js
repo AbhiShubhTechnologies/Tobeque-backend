@@ -45,9 +45,14 @@ function getPhoneSearchQuery(phone) {
     return { phone: trimmed };
   }
   const last10 = digits.slice(-10);
-  const candidates = Array.from(new Set([`+91${last10}`, last10, trimmed].filter(Boolean)));
+  const candidates = Array.from(
+    new Set([`+91${last10}`, `91${last10}`, `0${last10}`, last10, trimmed].filter(Boolean))
+  );
   return {
-    $or: candidates.map((value) => ({ phone: value })),
+    $or: [
+      ...candidates.map((value) => ({ phone: value })),
+      { phone: { $regex: `^(\\+?91|0)?[\\s-]*${last10}$` } }
+    ]
   };
 }
 
