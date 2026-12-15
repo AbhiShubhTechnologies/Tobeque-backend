@@ -403,6 +403,41 @@ const updateUserProfile = async (req, res, next) => {
   }
 };
 
+// Persist first order address onto the customer profile if they have none saved yet
+const saveDefaultAddressIfEmpty = async (userId, finalBillingAddress, finalAddress) => {
+  if (!userId || !finalBillingAddress?.street || finalBillingAddress.street === 'N/A') return;
+  const userDoc = await User.findById(userId);
+  if (!userDoc) return;
+
+  const hasExisting = Boolean(
+    userDoc.address?.trim() ||
+    userDoc.city?.trim() ||
+    userDoc.state?.trim() ||
+    userDoc.zipCode?.trim()
+  );
+  if (hasExisting) return;
+
+  userDoc.address = finalBillingAddress.street || '';
+  userDoc.city = finalBillingAddress.city || '';
+  userDoc.state = finalBillingAddress.state || '';
+  userDoc.zipCode = finalBillingAddress.zip || '';
+
+  const hasSeparateShipping =
+    finalAddress &&
+    (finalAddress.street !== finalBillingAddress.street ||
+      finalAddress.zip !== finalBillingAddress.zip ||
+      finalAddress.city !== finalBillingAddress.city ||
+      finalAddress.state !== finalBillingAddress.state);
+  if (hasSeparateShipping) {
+    userDoc.shippingAddress = finalAddress.street || '';
+    userDoc.shippingCity = finalAddress.city || '';
+    userDoc.shippingState = finalAddress.state || '';
+    userDoc.shippingZipCode = finalAddress.zip || '';
+  }
+
+  await userDoc.save();
+};
+
 // @desc    Place a new order
 // @route   POST /api/user-auth/orders
 // @access  Private (user)
@@ -550,6 +585,10 @@ const createOrder = async (req, res, next) => {
         await productToUpdate.save();
       }
     }
+
+    await saveDefaultAddressIfEmpty(req.user.id, finalBillingAddress, finalAddress).catch((err) => {
+      console.error('[Profile] Failed to auto-save order address:', err.message);
+    });
 
         // Order created successfully — trigger real-time admin alert
     notifyAdminNewOrder(order, req.user).catch((err) => {
@@ -877,6 +916,10 @@ const verifyRazorpayPayment = async (req, res, next) => {
         await productToUpdate.save();
       }
     }
+
+    await saveDefaultAddressIfEmpty(req.user.id, finalBillingAddress, finalAddress).catch((err) => {
+      console.error('[Profile] Failed to auto-save order address:', err.message);
+    });
 
         // Order created & verified — trigger real-time admin alert
     notifyAdminNewOrder(order, req.user).catch((err) => {
