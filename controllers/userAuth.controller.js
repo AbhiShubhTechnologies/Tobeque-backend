@@ -306,7 +306,7 @@ const getUserOrders = async (req, res, next) => {
       .sort('-createdAt')
       .populate({
         path: 'items',
-        populate: { path: 'product', select: 'name thumbnail' }
+        populate: { path: 'product', select: 'name thumbnail images' }
       });
 
     // 2. Orders placed via the website with same phone number (stored in shippingAddress JSON)
@@ -324,7 +324,7 @@ const getUserOrders = async (req, res, next) => {
           .sort('-createdAt')
           .populate({
             path: 'items',
-            populate: { path: 'product', select: 'name thumbnail' }
+            populate: { path: 'product', select: 'name thumbnail images' }
           });
       }
     }
