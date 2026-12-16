@@ -465,6 +465,121 @@ const sendOrderConfirmationEmail = async (order, user, items = []) => {
   }
 };
 
+const escapeHtml = (value) => String(value || '')
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;')
+  .replace(/'/g, '&#39;');
+
+// ─────────────────────────────────────────────
+//  Send Event Registration Confirmation Email (SMS-style message)
+// ─────────────────────────────────────────────
+const sendEventConfirmationEmail = async ({
+  toEmail,
+  studentName,
+  mobile,
+  discountLabel,
+  promoCode,
+  expiryDate,
+  eventName
+}) => {
+  try {
+    if (!toEmail || !String(toEmail).trim()) {
+      return { success: false, reason: 'No valid email address' };
+    }
+
+    if (!process.env.SMTP_USER || !process.env.SMTP_PASS) {
+      console.warn('[Email] SMTP_USER or SMTP_PASS not set in .env — skipping event confirmation email');
+      return { success: false, reason: 'SMTP not configured' };
+    }
+
+    const formattedExpiry = expiryDate
+      ? new Date(expiryDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
+      : 'expiry';
+
+    const greetingName = String(studentName || '').trim();
+    const smsStyleMessage =
+      `Congratulations! You have successfully registered at the Tobeque event and won ${discountLabel}. ` +
+      `Your promotional code is ${promoCode}. Log in to Tobeque using your mobile number (${mobile}) ` +
+      `and redeem your reward once before ${formattedExpiry}. Happy Shopping! - Team Tobeque`;
+
+    const text = greetingName ? `Hi ${greetingName},\n\n${smsStyleMessage}` : smsStyleMessage;
+
+    const html = `
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Your Tobeque Event Promo Code</title>
+</head>
+<body style="margin:0;padding:0;background-color:#FFF5F8;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#500724;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background-color:#ffffff;border:1px solid #F9A8D4;">
+          <tr>
+            <td style="padding:28px 28px 20px;border-bottom:1px solid #FBCFE8;text-align:center;">
+              <div style="font-size:24px;font-weight:700;letter-spacing:0.22em;color:#831843;text-transform:uppercase;">TOBEQUE</div>
+              ${eventName ? `<div style="font-size:11px;letter-spacing:0.16em;color:#9D4D70;text-transform:uppercase;margin-top:6px;">${escapeHtml(eventName)}</div>` : ''}
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:28px;">
+              ${greetingName ? `<p style="margin:0 0 14px;font-size:15px;color:#500724;">Hi <strong>${escapeHtml(greetingName)}</strong>,</p>` : ''}
+              <p style="margin:0 0 20px;font-size:14px;line-height:1.65;color:#500724;">
+                ${escapeHtml(smsStyleMessage)}
+              </p>
+              <div style="background-color:#FDF2F8;border:1px solid #F9A8D4;padding:18px;text-align:center;margin:20px 0;">
+                <div style="font-size:10px;font-weight:700;letter-spacing:0.18em;text-transform:uppercase;color:#9D4D70;margin-bottom:6px;">
+                  Your Promotional Code (${escapeHtml(discountLabel)})
+                </div>
+                <div style="font-size:22px;font-weight:700;letter-spacing:0.18em;color:#831843;">
+                  ${escapeHtml(promoCode)}
+                </div>
+                <div style="font-size:12px;color:#9D4D70;margin-top:8px;">
+                  Valid until ${escapeHtml(formattedExpiry)}
+                </div>
+              </div>
+              <div style="text-align:center;margin-top:24px;">
+                <a href="https://tobeque.com" style="display:inline-block;background-color:#9D174D;color:#ffffff;text-decoration:none;font-size:12px;font-weight:700;letter-spacing:0.16em;text-transform:uppercase;padding:12px 26px;">
+                  Shop at Tobeque
+                </a>
+              </div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:16px 28px;background-color:#FDF2F8;border-top:1px solid #FBCFE8;text-align:center;font-size:11px;color:#9D4D70;">
+              Happy Shopping! &mdash; Team Tobeque
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+    const transporter = createTransporter();
+    const mailOptions = {
+      from: `"${process.env.SMTP_FROM_NAME || 'Tobeque'}" <${process.env.SMTP_FROM_EMAIL || process.env.SMTP_USER}>`,
+      to: String(toEmail).trim().toLowerCase(),
+      subject: `Your Tobeque Event Reward Code: ${promoCode} (${discountLabel})`,
+      text,
+      html
+    };
+
+    const info = await transporter.sendMail(mailOptions);
+    console.log(`[Email] ✅ Event confirmation sent to ${toEmail} — Message ID: ${info.messageId}`);
+    return { success: true, messageId: info.messageId };
+  } catch (err) {
+    console.error(`[Email] ❌ Failed to send event confirmation:`, err.message);
+    return { success: false, error: err.message };
+  }
+};
+
 module.exports = {
-  sendOrderConfirmationEmail
+  sendOrderConfirmationEmail,
+  sendEventConfirmationEmail
 };

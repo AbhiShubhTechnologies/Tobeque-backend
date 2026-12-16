@@ -8,6 +8,7 @@ const {
   CustomerPromoAssignment
 } = require('../models');
 const { sendOtpViaSMS, sendEventConfirmationSMS } = require('../utils/smsService');
+const { sendEventConfirmationEmail } = require('../utils/emailService');
 const { normalizePhone, getPhoneSearchQuery } = require('../utils/phoneUtils');
 
 const OTP_EXPIRY_MINUTES = 10;
@@ -307,6 +308,256 @@ const getManagerEvents = async (req, res, next) => {
       events: formatted,
       promoCodes: topLevelPromoCodes,
       canRegisterWithoutEvent
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Shared helper: parse and validate incoming registration student fields
+function parseRegistrationStudentInput(body = {}) {
+  const { firstName, lastName, studentName, phone, email } = body;
+
+  let resolvedFirstName = '';
+  let resolvedLastName = '';
+  let resolvedStudentName = '';
+
+  if (firstName !== undefined || lastName !== undefined) {
+    resolvedFirstName = String(firstName || '').trim();
+    resolvedLastName = String(lastName || '').trim();
+    if (!resolvedFirstName) {
+      return { error: 'First name is required.' };
+    }
+    resolvedStudentName = `${resolvedFirstName} ${resolvedLastName}`.trim();
+  } else {
+    resolvedStudentName = String(studentName || '').trim();
+    if (resolvedStudentName.length < 1) {
+      return { error: 'First name is required.' };
+    }
+    const split = splitFullName(resolvedStudentName);
+    resolvedFirstName = split.firstName;
+    resolvedLastName = split.lastName;
+  }
+
+  const normalizedPhone = normalizePhone(phone);
+  if (!normalizedPhone || !/^\+91\d{10}$/.test(normalizedPhone)) {
+    return { error: 'Please enter a valid 10-digit mobile number.' };
+  }
+
+  const normalizedEmail = String(email || '').trim().toLowerCase();
+  if (!isValidEmail(normalizedEmail)) {
+    return { error: 'Please enter a valid email address.' };
+  }
+
+  return {
+    firstName: resolvedFirstName,
+    lastName: resolvedLastName,
+    studentName: resolvedStudentName,
+    normalizedPhone,
+    email: normalizedEmail
+  };
+}
+
+// Shared helper: reuse existing customer by mobile number or create a new customer
+async function findOrCreateCustomerByPhone({ normalizedPhone, firstName, lastName, email }) {
+  const phoneQuery = getPhoneSearchQuery(normalizedPhone);
+  let customer = await User.findOne(phoneQuery);
+
+  if (customer) {
+    if (customer.status === 'blocked') {
+      return {
+        errorStatus: 403,
+        error: 'This customer account is blocked and cannot receive rewards.'
+      };
+    }
+
+    let dirty = false;
+    if (!customer.phoneVerified) {
+      customer.phoneVerified = true;
+      dirty = true;
+    }
+    if (customer.phone !== normalizedPhone) {
+      customer.phone = normalizedPhone;
+      dirty = true;
+    }
+    if (!customer.firstName && firstName) {
+      customer.firstName = firstName;
+      dirty = true;
+    }
+    if (!customer.lastName && lastName) {
+      customer.lastName = lastName;
+      dirty = true;
+    }
+    if (!customer.email && email) {
+      const emailOwner = await User.findOne({
+        email,
+        _id: { $ne: customer._id }
+      }).select('_id');
+      if (!emailOwner) {
+        customer.email = email;
+        dirty = true;
+      }
+    }
+    if (dirty) await customer.save();
+    return { customer };
+  }
+
+  let safeEmail = email;
+  if (safeEmail) {
+    const emailOwner = await User.findOne({ email: safeEmail }).select('_id');
+    if (emailOwner) {
+      safeEmail = undefined;
+    }
+  }
+
+  customer = await User.create({
+    firstName,
+    lastName,
+    phone: normalizedPhone,
+    phoneVerified: true,
+    ...(safeEmail ? { email: safeEmail } : {}),
+    password: crypto.randomBytes(16).toString('hex'),
+    status: 'active'
+  });
+
+  return { customer };
+}
+
+// @desc    Direct event registration without OTP: find/create customer, assign promo code, and send SMS + Email
+// @route   POST /api/event-portal/registrations
+// @access  Private (Event Manager)
+const submitEventRegistration = async (req, res, next) => {
+  try {
+    const { eventId, couponId } = req.body;
+    const parsed = parseRegistrationStudentInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, error: parsed.error });
+    }
+
+    const { firstName, lastName, studentName, normalizedPhone, email } = parsed;
+
+    const check = await validateEventAndCouponForManager(eventId, couponId, req.eventManager._id);
+    if (!check.valid) {
+      return res.status(check.status).json({ success: false, error: check.error });
+    }
+    const { event, coupon } = check;
+
+    const custResult = await findOrCreateCustomerByPhone({
+      normalizedPhone,
+      firstName,
+      lastName,
+      email
+    });
+    if (custResult.error) {
+      return res.status(custResult.errorStatus || 400).json({
+        success: false,
+        error: custResult.error
+      });
+    }
+    const { customer } = custResult;
+
+    // Assign coupon to this customer (no duplicate assignment for the same customer + coupon)
+    const existingAssignment = await CustomerPromoAssignment.findOne({
+      customer: customer._id,
+      coupon: coupon._id
+    });
+    if (existingAssignment) {
+      return res.status(409).json({
+        success: false,
+        error: `Customer (${normalizedPhone}) already has promotional code ${coupon.code} assigned (${existingAssignment.status}).`
+      });
+    }
+
+    const registrationId = new mongoose.Types.ObjectId();
+    const registration = await EventRegistration.create({
+      _id: registrationId,
+      event: event ? event._id : null,
+      eventManager: req.eventManager._id,
+      firstName,
+      lastName,
+      studentName,
+      phone: normalizedPhone,
+      email,
+      coupon: coupon._id,
+      otpHash: 'DIRECT_NO_OTP',
+      otpExpiry: new Date(),
+      otpVerified: true,
+      otpVerifiedAt: new Date(),
+      customer: customer._id,
+      status: 'completed'
+    });
+
+    let assignment;
+    try {
+      assignment = await CustomerPromoAssignment.create({
+        customer: customer._id,
+        coupon: coupon._id,
+        event: event ? event._id : null,
+        eventRegistration: registration._id,
+        status: 'unused',
+        assignedAt: new Date()
+      });
+    } catch (err) {
+      await EventRegistration.deleteOne({ _id: registration._id }).catch(() => {});
+      if (err.code === 11000) {
+        return res.status(409).json({
+          success: false,
+          error: `Customer (${normalizedPhone}) already has promotional code ${coupon.code} assigned.`
+        });
+      }
+      throw err;
+    }
+
+    registration.assignment = assignment._id;
+    await registration.save();
+
+    const discountLabel = formatDiscountLabel(coupon);
+
+    // Send confirmation SMS and SMS-like Email in parallel without rolling back registration on failure
+    const [smsRes, emailRes] = await Promise.all([
+      sendEventConfirmationSMS({
+        mobile: registration.phone,
+        discountLabel,
+        promoCode: coupon.code,
+        expiryDate: coupon.expiryDate
+      }),
+      sendEventConfirmationEmail({
+        toEmail: registration.email,
+        studentName,
+        mobile: registration.phone,
+        discountLabel,
+        promoCode: coupon.code,
+        expiryDate: coupon.expiryDate,
+        eventName: event ? event.name : ''
+      })
+    ]);
+
+    registration.smsStatus = smsRes.success ? 'sent' : 'failed';
+    registration.smsError = smsRes.success ? '' : (smsRes.error || 'Failed to send SMS');
+    if (smsRes.success) {
+      registration.smsSentAt = new Date();
+    }
+    await registration.save();
+
+    res.status(201).json({
+      success: true,
+      message: 'Congratulations! Registration Completed Successfully.',
+      registration: {
+        registrationId: registration.id,
+        firstName,
+        lastName,
+        studentName: registration.studentName,
+        phone: registration.phone,
+        email: registration.email,
+        eventName: event ? event.name : '',
+        promoCode: coupon.code,
+        discountLabel,
+        assignmentStatus: assignment.status,
+        smsStatus: registration.smsStatus,
+        smsError: registration.smsError,
+        emailStatus: emailRes.success ? 'sent' : 'failed',
+        emailError: emailRes.success ? '' : (emailRes.reason || emailRes.error || 'Failed to send email')
+      }
     });
   } catch (error) {
     next(error);
@@ -810,6 +1061,7 @@ const retryEventConfirmationSms = async (req, res, next) => {
 
 module.exports = {
   getManagerEvents,
+  submitEventRegistration,
   sendEventRegistrationOtp,
   resendEventRegistrationOtp,
   verifyEventRegistrationOtp,

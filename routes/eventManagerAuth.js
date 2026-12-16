@@ -7,6 +7,7 @@ const {
 } = require('../controllers/eventManagerAuth.controller');
 const {
   getManagerEvents,
+  submitEventRegistration,
   sendEventRegistrationOtp,
   resendEventRegistrationOtp,
   verifyEventRegistrationOtp,
@@ -42,6 +43,7 @@ router.post('/logout', protectEventManager, logoutEventManager);
 
 // Event Registration Portal Operations (Event Manager only)
 router.get('/events', protectEventManager, getManagerEvents);
+router.post('/registrations', protectEventManager, otpSendLimiter, submitEventRegistration);
 router.post('/registrations/send-otp', protectEventManager, otpSendLimiter, sendEventRegistrationOtp);
 router.post('/registrations/:id/resend-otp', protectEventManager, otpSendLimiter, resendEventRegistrationOtp);
 router.post('/registrations/:id/verify-otp', protectEventManager, otpVerifyLimiter, verifyEventRegistrationOtp);
