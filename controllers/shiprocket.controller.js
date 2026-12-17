@@ -7,8 +7,90 @@
  * ─────────────────────────────────────────────────────────────────────────────
  */
 
+const axios = require('axios');
 const { Order, OrderItem, AdminLog, Setting } = require('../models');
 const shiprocket = require('../utils/shiprocket');
+
+const pincodeCache = new Map();
+const PINCODE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const PINCODE_CACHE_MAX_SIZE = 2000;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// @desc    Lookup Indian pincode areas, district (city), and state via server proxy
+// @route   GET /api/shipping/pincode/:pincode
+// @access  Public
+// ─────────────────────────────────────────────────────────────────────────────
+const lookupPincodeDetails = async (req, res) => {
+  const cleanPin = String(req.params.pincode || '').replace(/\D/g, '').slice(0, 6);
+  if (!/^\d{6}$/.test(cleanPin)) {
+    return res.status(400).json({ success: false, error: 'A valid 6-digit pincode is required.' });
+  }
+
+  const cached = pincodeCache.get(cleanPin);
+  if (cached && cached.expiresAt > Date.now()) {
+    return res.json({
+      success: true,
+      pincode: cleanPin,
+      postOffices: cached.postOffices,
+      cached: true
+    });
+  }
+
+  const fetchFromPostalApi = () =>
+    axios.get(`https://api.postalpincode.in/pincode/${cleanPin}`, {
+      timeout: 5500,
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'Mozilla/5.0 (compatible; TobequeCheckout/1.0)'
+      }
+    });
+
+  let responseData = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetchFromPostalApi();
+      responseData = response.data;
+      break;
+    } catch (err) {
+      if (attempt === 1) {
+        console.warn(`[PincodeLookup] Failed for ${cleanPin}:`, err.message);
+        return res.json({
+          success: false,
+          unavailable: true,
+          pincode: cleanPin,
+          postOffices: [],
+          error: 'Could not auto-fetch areas. Please enter City and State manually.'
+        });
+      }
+    }
+  }
+
+  const result = Array.isArray(responseData) ? responseData[0] : responseData;
+  if (result?.Status === 'Success' && Array.isArray(result.PostOffice) && result.PostOffice.length > 0) {
+    if (pincodeCache.size >= PINCODE_CACHE_MAX_SIZE) {
+      const oldestKey = pincodeCache.keys().next().value;
+      if (oldestKey) pincodeCache.delete(oldestKey);
+    }
+    pincodeCache.set(cleanPin, {
+      postOffices: result.PostOffice,
+      expiresAt: Date.now() + PINCODE_CACHE_TTL_MS
+    });
+
+    return res.json({
+      success: true,
+      pincode: cleanPin,
+      postOffices: result.PostOffice
+    });
+  }
+
+  return res.json({
+    success: false,
+    notFound: true,
+    pincode: cleanPin,
+    postOffices: [],
+    error: 'No areas found for this pincode.'
+  });
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // @desc    Calculate live shipping rate for a given pincode (public endpoint)
@@ -642,6 +724,7 @@ const testShiprocketConnection = async (req, res, next) => {
 };
 
 module.exports = {
+  lookupPincodeDetails,
   calculateShippingRate,
   pushOrderToShiprocket,
   assignCourier,

@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { protect } = require('../middlewares/auth');
 const {
+  lookupPincodeDetails,
   calculateShippingRate,
   pushOrderToShiprocket,
   assignCourier,
@@ -18,6 +19,7 @@ const {
 } = require('../controllers/shiprocket.controller');
 
 // ─── Public Routes (No Auth) ───────────────────────────────────────────────────────────
+router.get('/pincode/:pincode', lookupPincodeDetails); // Pincode area/city/state lookup
 router.post('/calculate', calculateShippingRate); // Live shipping rate for checkout
 // NOTE: Do NOT put the word "shiprocket" in the webhook URL per Shiprocket docs.
 // Register this URL in Shiprocket: Settings > API > Webhooks
