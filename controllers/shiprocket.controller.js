@@ -7,7 +7,6 @@
  * ─────────────────────────────────────────────────────────────────────────────
  */
 
-const axios = require('axios');
 const { Order, OrderItem, AdminLog, Setting } = require('../models');
 const shiprocket = require('../utils/shiprocket');
 
@@ -36,20 +35,30 @@ const lookupPincodeDetails = async (req, res) => {
     });
   }
 
-  const fetchFromPostalApi = () =>
-    axios.get(`https://api.postalpincode.in/pincode/${cleanPin}`, {
-      timeout: 5500,
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': 'Mozilla/5.0 (compatible; TobequeCheckout/1.0)'
+  const fetchFromPostalApi = async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5500);
+    try {
+      const res = await fetch(`https://api.postalpincode.in/pincode/${cleanPin}`, {
+        signal: controller.signal,
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'Mozilla/5.0 (compatible; TobequeCheckout/1.0)'
+        }
+      });
+      if (!res.ok) {
+        throw new Error(`Postal API responded with ${res.status}`);
       }
-    });
+      return await res.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
   let responseData = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const response = await fetchFromPostalApi();
-      responseData = response.data;
+      responseData = await fetchFromPostalApi();
       break;
     } catch (err) {
       if (attempt === 1) {
