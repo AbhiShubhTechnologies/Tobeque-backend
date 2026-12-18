@@ -1,24 +1,79 @@
 const nodemailer = require('nodemailer');
+const mongoose = require('mongoose');
+
+// Resolve SMTP configuration from Admin Panel Settings first, then process.env fallback
+const getSmtpConfig = async () => {
+  let host = (process.env.SMTP_HOST || '').trim();
+  let port = parseInt(process.env.SMTP_PORT, 10) || 587;
+  let user = (process.env.SMTP_USER || '').trim();
+  let pass = (process.env.SMTP_PASS || '').trim();
+  const service = (process.env.SMTP_SERVICE || '').trim();
+  let fromName = (process.env.SMTP_FROM_NAME || 'Tobeque').trim();
+  let fromEmail = (process.env.SMTP_FROM_EMAIL || '').trim();
+  let hasDbHostOverride = false;
+
+  try {
+    const Setting = mongoose.models.Setting || require('../models/setting');
+    const settings = await Setting.find({
+      key: { $in: ['smtpHost', 'smtpPort', 'smtpUser', 'smtpPassword', 'storeName'] }
+    });
+    const map = {};
+    settings.forEach((s) => { map[s.key] = s.value; });
+
+    if (map.smtpHost && String(map.smtpHost).trim()) {
+      host = String(map.smtpHost).trim();
+      hasDbHostOverride = true;
+    }
+    if (map.smtpPort && parseInt(map.smtpPort, 10)) {
+      port = parseInt(map.smtpPort, 10);
+    }
+    if (map.smtpUser && String(map.smtpUser).trim()) {
+      user = String(map.smtpUser).trim();
+      if (!fromEmail || hasDbHostOverride) {
+        fromEmail = user;
+      }
+    }
+    if (map.smtpPassword && String(map.smtpPassword).trim()) {
+      pass = String(map.smtpPassword).trim();
+    }
+    if (map.storeName && String(map.storeName).trim()) {
+      fromName = String(map.storeName).trim();
+    }
+  } catch (err) {
+    // Fallback silently to .env values
+  }
+
+  return {
+    service: hasDbHostOverride ? '' : service,
+    host: host || 'smtp.gmail.com',
+    port,
+    secure: port === 465,
+    user,
+    pass,
+    fromName: fromName || 'Tobeque',
+    fromEmail: fromEmail || user
+  };
+};
 
 // ─────────────────────────────────────────────
 //  Create Nodemailer Transporter
 // ─────────────────────────────────────────────
-const createTransporter = () => {
+const createTransporter = (smtpConfig) => {
   const config = {
     auth: {
-      user: process.env.SMTP_USER || '',
-      pass: process.env.SMTP_PASS || ''
+      user: smtpConfig.user || '',
+      pass: smtpConfig.pass || ''
     }
   };
 
-  if (process.env.SMTP_SERVICE) {
-    config.service = process.env.SMTP_SERVICE;
+  if (smtpConfig.service) {
+    config.service = smtpConfig.service;
   } else {
-    config.host = process.env.SMTP_HOST || 'smtp.gmail.com';
-    config.port = parseInt(process.env.SMTP_PORT) || 587;
-    config.secure = parseInt(process.env.SMTP_PORT) === 465;
+    config.host = smtpConfig.host;
+    config.port = smtpConfig.port;
+    config.secure = smtpConfig.secure;
   }
-  
+
   return nodemailer.createTransport(config);
 };
 
@@ -438,18 +493,20 @@ const sendOrderConfirmationEmail = async (order, user, items = []) => {
       return { success: false, reason: 'No valid email address' };
     }
 
+    const smtpConfig = await getSmtpConfig();
+
     // Skip if SMTP not configured
-    if (!process.env.SMTP_USER || !process.env.SMTP_PASS) {
-      console.warn('[Email] SMTP_USER or SMTP_PASS not set in .env — skipping email send');
+    if (!smtpConfig.user || !smtpConfig.pass) {
+      console.warn('[Email] SMTP user/password not configured in Admin Settings or .env — skipping email send');
       return { success: false, reason: 'SMTP not configured' };
     }
 
-    const transporter = createTransporter();
+    const transporter = createTransporter(smtpConfig);
 
     const subject = `Official Tax Invoice & Order Confirmation — Order #${order.orderNumber} 📄`;
 
     const mailOptions = {
-      from: `"${process.env.SMTP_FROM_NAME || 'Tobeque'}" <${process.env.SMTP_FROM_EMAIL || process.env.SMTP_USER}>`,
+      from: `"${smtpConfig.fromName}" <${smtpConfig.fromEmail}>`,
       to: toEmail,
       subject,
       text: buildPlainText({ order, user, items }),
@@ -489,8 +546,9 @@ const sendEventConfirmationEmail = async ({
       return { success: false, reason: 'No valid email address' };
     }
 
-    if (!process.env.SMTP_USER || !process.env.SMTP_PASS) {
-      console.warn('[Email] SMTP_USER or SMTP_PASS not set in .env — skipping event confirmation email');
+    const smtpConfig = await getSmtpConfig();
+    if (!smtpConfig.user || !smtpConfig.pass) {
+      console.warn('[Email] SMTP user/password not configured in Admin Settings or .env — skipping event confirmation email');
       return { success: false, reason: 'SMTP not configured' };
     }
 
@@ -561,9 +619,9 @@ const sendEventConfirmationEmail = async ({
 </body>
 </html>`;
 
-    const transporter = createTransporter();
+    const transporter = createTransporter(smtpConfig);
     const mailOptions = {
-      from: `"${process.env.SMTP_FROM_NAME || 'Tobeque'}" <${process.env.SMTP_FROM_EMAIL || process.env.SMTP_USER}>`,
+      from: `"${smtpConfig.fromName}" <${smtpConfig.fromEmail}>`,
       to: String(toEmail).trim().toLowerCase(),
       subject: `Your Tobeque Event Reward Code: ${promoCode} (${discountLabel})`,
       text,
