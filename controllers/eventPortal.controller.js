@@ -1076,8 +1076,67 @@ const retryEventConfirmationSms = async (req, res, next) => {
   }
 };
 
+// @desc    Verify an already-registered customer by mobile number and return their profile + assigned promos
+// @route   POST /api/event-portal/customers/lookup
+// @access  Private (Event Manager)
+const lookupRegisteredCustomerByPhone = async (req, res, next) => {
+  try {
+    const normalizedPhone = normalizePhone(req.body?.phone);
+    if (!normalizedPhone || !/^\+91\d{10}$/.test(normalizedPhone)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please enter a valid 10-digit mobile number.'
+      });
+    }
+
+    const customer = await User.findOne(getPhoneSearchQuery(normalizedPhone));
+    if (!customer) {
+      return res.status(404).json({
+        success: false,
+        found: false,
+        error: `No registered user found with mobile number ${normalizedPhone}. Please use new registration.`
+      });
+    }
+
+    if (customer.status === 'blocked') {
+      return res.status(403).json({
+        success: false,
+        error: 'This customer account is blocked and cannot receive rewards.'
+      });
+    }
+
+    const assignments = await CustomerPromoAssignment.find({ customer: customer._id })
+      .populate('coupon', 'code type discountValue')
+      .sort({ assignedAt: -1, createdAt: -1 })
+      .lean();
+
+    res.json({
+      success: true,
+      found: true,
+      customer: {
+        id: customer.id,
+        firstName: customer.firstName || '',
+        lastName: customer.lastName || '',
+        phone: customer.phone || normalizedPhone,
+        email: customer.email || '',
+        phoneVerified: Boolean(customer.phoneVerified),
+        assignedCoupons: assignments
+          .filter((a) => a.coupon)
+          .map((a) => ({
+            couponId: String(a.coupon._id),
+            code: a.coupon.code,
+            status: a.status
+          }))
+      }
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
   getManagerEvents,
+  lookupRegisteredCustomerByPhone,
   submitEventRegistration,
   sendEventRegistrationOtp,
   resendEventRegistrationOtp,

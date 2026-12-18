@@ -208,9 +208,56 @@ const deleteCustomer = async (req, res, next) => {
   }
 };
 
+// @desc    Delete an assigned event promo code from a customer
+// @route   DELETE /api/customers/:id/promos/:assignmentId
+// @access  Private
+const deleteCustomerPromoAssignment = async (req, res, next) => {
+  try {
+    const { id, assignmentId } = req.params;
+
+    const customer = await User.findById(id);
+    if (!customer) {
+      return res.status(404).json({ success: false, error: 'Customer not found' });
+    }
+
+    const assignment = await CustomerPromoAssignment.findOne({
+      _id: assignmentId,
+      customer: customer._id
+    }).populate('coupon', 'code');
+
+    if (!assignment) {
+      return res.status(404).json({ success: false, error: 'Assigned coupon not found for this customer' });
+    }
+
+    const couponCode = assignment.coupon?.code || 'PROMO';
+    const linkedRegId = assignment.eventRegistration;
+
+    await assignment.deleteOne();
+    if (linkedRegId) {
+      await EventRegistration.deleteOne({ _id: linkedRegId });
+    }
+
+    await AdminLog.create({
+      adminId: req.admin.id,
+      action: `Deleted assigned promo code ${couponCode} from customer ${customer.email || customer.phone || id}`,
+      entityType: 'customer',
+      entityId: customer.id,
+      ipAddress: req.ip
+    });
+
+    res.json({
+      success: true,
+      message: `Promo code ${couponCode} deleted from customer successfully`
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
   getCustomers,
   getCustomerById,
   toggleCustomerStatus,
-  deleteCustomer
+  deleteCustomer,
+  deleteCustomerPromoAssignment
 };
