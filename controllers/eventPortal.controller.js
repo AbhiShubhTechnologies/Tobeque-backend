@@ -16,6 +16,17 @@ const OTP_RESEND_COOLDOWN_SECONDS = 30;
 const MAX_OTP_VERIFY_ATTEMPTS = 5;
 const MAX_OTP_RESENDS = 5;
 
+const lookupOtpChallenges = new Map();
+
+function pruneExpiredLookupChallenges() {
+  const now = Date.now();
+  for (const [id, entry] of lookupOtpChallenges.entries()) {
+    if (entry.expiresAt <= now) {
+      lookupOtpChallenges.delete(id);
+    }
+  }
+}
+
 const isValidEmail = (email) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || '').trim());
 
 const hashRegistrationOtp = (registrationId, phone, otp) => {
@@ -1076,6 +1087,239 @@ const retryEventConfirmationSms = async (req, res, next) => {
   }
 };
 
+async function buildCustomerLookupPayload(customer, fallbackPhone) {
+  const assignments = await CustomerPromoAssignment.find({ customer: customer._id })
+    .populate('coupon', 'code type discountValue')
+    .sort({ assignedAt: -1, createdAt: -1 })
+    .lean();
+
+  return {
+    id: customer.id,
+    firstName: customer.firstName || '',
+    lastName: customer.lastName || '',
+    phone: customer.phone || fallbackPhone,
+    email: customer.email || '',
+    phoneVerified: Boolean(customer.phoneVerified),
+    assignedCoupons: assignments
+      .filter((a) => a.coupon)
+      .map((a) => ({
+        couponId: String(a.coupon._id),
+        code: a.coupon.code,
+        status: a.status
+      }))
+  };
+}
+
+// @desc    Send OTP to verify an already-registered customer by mobile number
+// @route   POST /api/event-portal/customers/send-otp
+// @access  Private (Event Manager)
+const sendRegisteredCustomerOtp = async (req, res, next) => {
+  try {
+    const normalizedPhone = normalizePhone(req.body?.phone);
+    if (!normalizedPhone || !/^\+91\d{10}$/.test(normalizedPhone)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please enter a valid 10-digit mobile number.'
+      });
+    }
+
+    const customer = await User.findOne(getPhoneSearchQuery(normalizedPhone));
+    if (!customer) {
+      return res.status(404).json({
+        success: false,
+        found: false,
+        error: `No registered user found with mobile number ${normalizedPhone}. Please use New Registration.`
+      });
+    }
+
+    if (customer.status === 'blocked') {
+      return res.status(403).json({
+        success: false,
+        error: 'This customer account is blocked and cannot receive rewards.'
+      });
+    }
+
+    pruneExpiredLookupChallenges();
+    const challengeId = crypto.randomUUID();
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    const otpHash = hashRegistrationOtp(challengeId, normalizedPhone, otp);
+
+    lookupOtpChallenges.set(challengeId, {
+      managerId: String(req.eventManager._id),
+      customerId: String(customer._id),
+      phone: normalizedPhone,
+      otpHash,
+      expiresAt: Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000,
+      attempts: 0,
+      resendCount: 0,
+      lastSentAt: Date.now()
+    });
+
+    const smsSent = await sendOtpViaSMS(normalizedPhone, otp);
+    if (!smsSent) {
+      lookupOtpChallenges.delete(challengeId);
+      return res.status(502).json({
+        success: false,
+        error: 'Failed to send verification OTP SMS. Please try again.'
+      });
+    }
+
+    res.json({
+      success: true,
+      challengeId,
+      phone: normalizedPhone,
+      message: `Verification OTP sent to ${normalizedPhone}.`,
+      resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Resend OTP for existing-customer verification
+// @route   POST /api/event-portal/customers/resend-otp
+// @access  Private (Event Manager)
+const resendRegisteredCustomerOtp = async (req, res, next) => {
+  try {
+    const { challengeId } = req.body || {};
+    const challenge = challengeId ? lookupOtpChallenges.get(String(challengeId)) : null;
+
+    if (!challenge || challenge.managerId !== String(req.eventManager._id)) {
+      return res.status(404).json({
+        success: false,
+        error: 'Verification session not found or expired. Please enter the phone number again.'
+      });
+    }
+
+    if (Date.now() > challenge.expiresAt) {
+      lookupOtpChallenges.delete(String(challengeId));
+      return res.status(401).json({
+        success: false,
+        error: 'OTP session expired. Please request a new OTP.'
+      });
+    }
+
+    if (challenge.resendCount >= MAX_OTP_RESENDS) {
+      return res.status(429).json({
+        success: false,
+        error: 'Maximum OTP resend limit reached. Please start again.'
+      });
+    }
+
+    const secondsSinceLast = Math.floor((Date.now() - challenge.lastSentAt) / 1000);
+    if (secondsSinceLast < OTP_RESEND_COOLDOWN_SECONDS) {
+      const waitSec = OTP_RESEND_COOLDOWN_SECONDS - secondsSinceLast;
+      return res.status(429).json({
+        success: false,
+        error: `Please wait ${waitSec} second(s) before resending OTP.`
+      });
+    }
+
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    challenge.otpHash = hashRegistrationOtp(String(challengeId), challenge.phone, otp);
+    challenge.expiresAt = Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000;
+    challenge.attempts = 0;
+    challenge.resendCount += 1;
+    challenge.lastSentAt = Date.now();
+
+    const smsSent = await sendOtpViaSMS(challenge.phone, otp);
+    if (!smsSent) {
+      return res.status(502).json({
+        success: false,
+        error: 'Failed to resend OTP SMS. Please try again.'
+      });
+    }
+
+    res.json({
+      success: true,
+      message: `A new OTP has been sent to ${challenge.phone}.`,
+      resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Verify OTP for existing customer and return their profile + assigned promos
+// @route   POST /api/event-portal/customers/verify-otp
+// @access  Private (Event Manager)
+const verifyRegisteredCustomerOtp = async (req, res, next) => {
+  try {
+    const { challengeId, otp } = req.body || {};
+    if (!challengeId || !otp || !String(otp).trim()) {
+      return res.status(400).json({ success: false, error: 'Verification code is required.' });
+    }
+
+    const challenge = lookupOtpChallenges.get(String(challengeId));
+    if (!challenge || challenge.managerId !== String(req.eventManager._id)) {
+      return res.status(404).json({
+        success: false,
+        error: 'Verification session not found or expired. Please send OTP again.'
+      });
+    }
+
+    if (Date.now() > challenge.expiresAt) {
+      lookupOtpChallenges.delete(String(challengeId));
+      return res.status(401).json({
+        success: false,
+        error: 'OTP has expired. Please request a new OTP.'
+      });
+    }
+
+    if (challenge.attempts >= MAX_OTP_VERIFY_ATTEMPTS) {
+      return res.status(429).json({
+        success: false,
+        error: 'Maximum OTP verification attempts exceeded. Please resend a new OTP.'
+      });
+    }
+
+    const isOtpValid = verifyRegistrationOtpHash(
+      String(challengeId),
+      challenge.phone,
+      otp,
+      challenge.otpHash
+    );
+
+    if (!isOtpValid) {
+      challenge.attempts += 1;
+      const remaining = Math.max(0, MAX_OTP_VERIFY_ATTEMPTS - challenge.attempts);
+      return res.status(401).json({
+        success: false,
+        error: remaining > 0
+          ? `Invalid OTP. ${remaining} attempt(s) remaining.`
+          : 'Invalid OTP. Maximum attempts reached; please resend a new OTP.'
+      });
+    }
+
+    lookupOtpChallenges.delete(String(challengeId));
+
+    const customer = await User.findById(challenge.customerId);
+    if (!customer) {
+      return res.status(404).json({ success: false, error: 'Customer account not found.' });
+    }
+    if (customer.status === 'blocked') {
+      return res.status(403).json({
+        success: false,
+        error: 'This customer account is blocked and cannot receive rewards.'
+      });
+    }
+
+    if (!customer.phoneVerified) {
+      customer.phoneVerified = true;
+      await customer.save();
+    }
+
+    const payload = await buildCustomerLookupPayload(customer, challenge.phone);
+    res.json({
+      success: true,
+      found: true,
+      customer: payload
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 // @desc    Verify an already-registered customer by mobile number and return their profile + assigned promos
 // @route   POST /api/event-portal/customers/lookup
 // @access  Private (Event Manager)
@@ -1105,29 +1349,12 @@ const lookupRegisteredCustomerByPhone = async (req, res, next) => {
       });
     }
 
-    const assignments = await CustomerPromoAssignment.find({ customer: customer._id })
-      .populate('coupon', 'code type discountValue')
-      .sort({ assignedAt: -1, createdAt: -1 })
-      .lean();
+    const payload = await buildCustomerLookupPayload(customer, normalizedPhone);
 
     res.json({
       success: true,
       found: true,
-      customer: {
-        id: customer.id,
-        firstName: customer.firstName || '',
-        lastName: customer.lastName || '',
-        phone: customer.phone || normalizedPhone,
-        email: customer.email || '',
-        phoneVerified: Boolean(customer.phoneVerified),
-        assignedCoupons: assignments
-          .filter((a) => a.coupon)
-          .map((a) => ({
-            couponId: String(a.coupon._id),
-            code: a.coupon.code,
-            status: a.status
-          }))
-      }
+      customer: payload
     });
   } catch (error) {
     next(error);
@@ -1137,6 +1364,9 @@ const lookupRegisteredCustomerByPhone = async (req, res, next) => {
 module.exports = {
   getManagerEvents,
   lookupRegisteredCustomerByPhone,
+  sendRegisteredCustomerOtp,
+  resendRegisteredCustomerOtp,
+  verifyRegisteredCustomerOtp,
   submitEventRegistration,
   sendEventRegistrationOtp,
   resendEventRegistrationOtp,

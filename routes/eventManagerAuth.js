@@ -8,6 +8,9 @@ const {
 const {
   getManagerEvents,
   lookupRegisteredCustomerByPhone,
+  sendRegisteredCustomerOtp,
+  resendRegisteredCustomerOtp,
+  verifyRegisteredCustomerOtp,
   submitEventRegistration,
   sendEventRegistrationOtp,
   resendEventRegistrationOtp,
@@ -45,6 +48,9 @@ router.post('/logout', protectEventManager, logoutEventManager);
 // Event Registration Portal Operations (Event Manager only)
 router.get('/events', protectEventManager, getManagerEvents);
 router.post('/customers/lookup', protectEventManager, otpSendLimiter, lookupRegisteredCustomerByPhone);
+router.post('/customers/send-otp', protectEventManager, otpSendLimiter, sendRegisteredCustomerOtp);
+router.post('/customers/resend-otp', protectEventManager, otpSendLimiter, resendRegisteredCustomerOtp);
+router.post('/customers/verify-otp', protectEventManager, otpVerifyLimiter, verifyRegisteredCustomerOtp);
 router.post('/registrations', protectEventManager, otpSendLimiter, submitEventRegistration);
 router.post('/registrations/send-otp', protectEventManager, otpSendLimiter, sendEventRegistrationOtp);
 router.post('/registrations/:id/resend-otp', protectEventManager, otpSendLimiter, resendEventRegistrationOtp);
