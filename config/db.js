@@ -43,6 +43,19 @@ const testConnection = async () => {
             );
           }
         }
+
+        // Drop legacy unique customer_1_coupon_1 index so the same promo code can be assigned multiple times to one customer
+        const promoCollections = await db.listCollections({ name: 'customerpromoassignments' }).toArray();
+        if (promoCollections.length > 0) {
+          const promoIndexes = await db.collection('customerpromoassignments').indexes();
+          const uniqueCustCouponIdx = promoIndexes.find(
+            (idx) => idx.name === 'customer_1_coupon_1' && idx.unique
+          );
+          if (uniqueCustCouponIdx) {
+            await db.collection('customerpromoassignments').dropIndex('customer_1_coupon_1');
+            console.log('✅ Successfully dropped unique customer_1_coupon_1 index from customerpromoassignments.');
+          }
+        }
       }
     } catch (cleanErr) {
       console.warn('Notice: user/category index cleanup encountered issue (non-fatal):', cleanErr.message);

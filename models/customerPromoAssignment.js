@@ -68,7 +68,7 @@ const CustomerPromoAssignmentSchema = new mongoose.Schema({
   }
 });
 
-// Database-level enforcement: one assignment per customer per shared promo code across events
-CustomerPromoAssignmentSchema.index({ customer: 1, coupon: 1 }, { unique: true });
+// Non-unique compound index so a customer can receive multiple assignments of the same coupon
+CustomerPromoAssignmentSchema.index({ customer: 1, coupon: 1 });
 
 module.exports = mongoose.model('CustomerPromoAssignment', CustomerPromoAssignmentSchema);

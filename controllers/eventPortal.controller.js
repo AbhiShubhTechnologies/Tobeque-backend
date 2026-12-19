@@ -17,12 +17,19 @@ const MAX_OTP_VERIFY_ATTEMPTS = 5;
 const MAX_OTP_RESENDS = 5;
 
 const lookupOtpChallenges = new Map();
+const verifiedExistingCustomerTokens = new Map();
+const EXISTING_USER_VERIFICATION_TTL_MS = 15 * 60 * 1000;
 
 function pruneExpiredLookupChallenges() {
   const now = Date.now();
   for (const [id, entry] of lookupOtpChallenges.entries()) {
     if (entry.expiresAt <= now) {
       lookupOtpChallenges.delete(id);
+    }
+  }
+  for (const [tok, entry] of verifiedExistingCustomerTokens.entries()) {
+    if (entry.expiresAt <= now) {
+      verifiedExistingCustomerTokens.delete(tok);
     }
   }
 }
@@ -456,13 +463,37 @@ async function findOrCreateCustomerByPhone({ normalizedPhone, firstName, lastNam
 // @access  Private (Event Manager)
 const submitEventRegistration = async (req, res, next) => {
   try {
-    const { eventId, couponId } = req.body;
+    const { eventId, couponId, verificationToken } = req.body;
     const parsed = parseRegistrationStudentInput(req.body);
     if (parsed.error) {
       return res.status(400).json({ success: false, error: parsed.error });
     }
 
     const { firstName, lastName, studentName, normalizedPhone, email } = parsed;
+
+    // Require "Already Registered User" OTP verification when phone already belongs to a registered customer
+    pruneExpiredLookupChallenges();
+    const existingCustomer = await User.findOne(getPhoneSearchQuery(normalizedPhone));
+    let verifiedExistingEntry = null;
+    if (existingCustomer) {
+      const tokenStr = verificationToken ? String(verificationToken) : '';
+      const entry = tokenStr ? verifiedExistingCustomerTokens.get(tokenStr) : null;
+      const isTokenValid =
+        entry &&
+        entry.expiresAt > Date.now() &&
+        entry.managerId === String(req.eventManager._id) &&
+        entry.customerId === String(existingCustomer._id) &&
+        entry.phone === normalizedPhone;
+
+      if (!isTokenValid) {
+        return res.status(409).json({
+          success: false,
+          alreadyRegistered: true,
+          error: `User with this mobile number (${normalizedPhone}) is already registered. Please verify them in the "Already Registered User" section to assign a coupon code.`
+        });
+      }
+      verifiedExistingEntry = { token: tokenStr };
+    }
 
     const check = await validateEventAndCouponForManager(eventId, couponId, req.eventManager._id);
     if (!check.valid) {
@@ -483,18 +514,6 @@ const submitEventRegistration = async (req, res, next) => {
       });
     }
     const { customer } = custResult;
-
-    // Assign coupon to this customer (no duplicate assignment for the same customer + coupon)
-    const existingAssignment = await CustomerPromoAssignment.findOne({
-      customer: customer._id,
-      coupon: coupon._id
-    });
-    if (existingAssignment) {
-      return res.status(409).json({
-        success: false,
-        error: `Customer (${normalizedPhone}) already has promotional code ${coupon.code} assigned (${existingAssignment.status}).`
-      });
-    }
 
     const registrationId = new mongoose.Types.ObjectId();
     const registration = await EventRegistration.create({
@@ -527,17 +546,15 @@ const submitEventRegistration = async (req, res, next) => {
       });
     } catch (err) {
       await EventRegistration.deleteOne({ _id: registration._id }).catch(() => {});
-      if (err.code === 11000) {
-        return res.status(409).json({
-          success: false,
-          error: `Customer (${normalizedPhone}) already has promotional code ${coupon.code} assigned.`
-        });
-      }
       throw err;
     }
 
     registration.assignment = assignment._id;
     await registration.save();
+
+    if (verifiedExistingEntry) {
+      verifiedExistingCustomerTokens.delete(verifiedExistingEntry.token);
+    }
 
     const discountLabel = formatDiscountLabel(coupon);
 
@@ -948,41 +965,14 @@ const verifyEventRegistrationOtp = async (req, res, next) => {
       });
     }
 
-    // Enforce one-time assignment per customer per shared promo code
-    const existingAssignment = await CustomerPromoAssignment.findOne({
+    const assignment = await CustomerPromoAssignment.create({
       customer: customer._id,
-      coupon: coupon._id
+      coupon: coupon._id,
+      event: event ? event._id : null,
+      eventRegistration: registration._id,
+      status: 'unused',
+      assignedAt: new Date()
     });
-
-    if (existingAssignment) {
-      registration.status = 'cancelled';
-      registration.otpHash = 'VERIFIED_SINGLE_USE';
-      await registration.save();
-      return res.status(409).json({
-        success: false,
-        error: `Customer (${registration.phone}) already has promotional code ${coupon.code} (${existingAssignment.status}). Duplicate assignments are not allowed.`
-      });
-    }
-
-    let assignment;
-    try {
-      assignment = await CustomerPromoAssignment.create({
-        customer: customer._id,
-        coupon: coupon._id,
-        event: event ? event._id : null,
-        eventRegistration: registration._id,
-        status: 'unused',
-        assignedAt: new Date()
-      });
-    } catch (err) {
-      if (err.code === 11000) {
-        return res.status(409).json({
-          success: false,
-          error: `Customer already has an assignment for promotional code ${coupon.code}.`
-        });
-      }
-      throw err;
-    }
 
     // Consume OTP & finalize registration record
     registration.otpVerified = true;
@@ -1310,9 +1300,18 @@ const verifyRegisteredCustomerOtp = async (req, res, next) => {
     }
 
     const payload = await buildCustomerLookupPayload(customer, challenge.phone);
+    const verificationToken = crypto.randomUUID();
+    verifiedExistingCustomerTokens.set(verificationToken, {
+      managerId: String(req.eventManager._id),
+      customerId: String(customer._id),
+      phone: challenge.phone,
+      expiresAt: Date.now() + EXISTING_USER_VERIFICATION_TTL_MS
+    });
+
     res.json({
       success: true,
       found: true,
+      verificationToken,
       customer: payload
     });
   } catch (error) {

@@ -103,33 +103,40 @@ async function validateCouponForCustomer({ code, subtotal, customer }) {
       );
     }
 
+    // Find an unused assignment first so a user with multiple assignments of the same coupon can redeem each one
     assignment = await CustomerPromoAssignment.findOne({
       customer: customer._id,
-      coupon: coupon._id
-    });
+      coupon: coupon._id,
+      status: 'unused'
+    }).sort({ assignedAt: 1, createdAt: 1 });
 
     if (!assignment) {
-      throw createCouponError(
-        403,
-        'This promotional code is exclusive to registered event participants and is not assigned to your account.'
-      );
-    }
+      const fallbackAssignment = await CustomerPromoAssignment.findOne({
+        customer: customer._id,
+        coupon: coupon._id
+      }).sort({ assignedAt: -1, createdAt: -1 });
 
-    if (assignment.status === 'redeemed') {
-      throw createCouponError(
-        400,
-        'You have already redeemed this event promotional code. It can only be used once.'
-      );
-    }
+      if (!fallbackAssignment) {
+        throw createCouponError(
+          403,
+          'This promotional code is exclusive to registered event participants and is not assigned to your account.'
+        );
+      }
 
-    if (assignment.status === 'reserved') {
-      throw createCouponError(
-        409,
-        'This promotional code is currently being processed for another checkout attempt.'
-      );
-    }
+      if (fallbackAssignment.status === 'redeemed') {
+        throw createCouponError(
+          400,
+          'You have already redeemed all available assignments for this event promotional code.'
+        );
+      }
 
-    if (assignment.status !== 'unused') {
+      if (fallbackAssignment.status === 'reserved') {
+        throw createCouponError(
+          409,
+          'This promotional code is currently being processed for another checkout attempt.'
+        );
+      }
+
       throw createCouponError(403, 'This promotional code assignment is not active.');
     }
   }
