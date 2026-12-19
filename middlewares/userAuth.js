@@ -116,7 +116,9 @@ const optionalProtectUser = async (req, res, next) => {
       req.user = null;
       return next();
     }
-    const user = await User.findById(decoded.id).select('-password -otpCode -otpExpiry');
+    const user = decoded.id === 'demo_test_user_id'
+      ? await User.findOne(getPhoneSearchQuery(DEMO_PHONE_LAST10)).select('-password -otpCode -otpExpiry')
+      : await User.findById(decoded.id).select('-password -otpCode -otpExpiry');
     req.user = user && user.status !== 'blocked' ? user : null;
   } catch {
     req.user = null;
