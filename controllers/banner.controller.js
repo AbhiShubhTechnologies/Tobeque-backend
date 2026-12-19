@@ -1,6 +1,12 @@
 const { Banner, AdminLog } = require('../models');
 const { deleteCloudinaryAsset } = require('../utils/cloudinary');
 
+const parseBannerBool = (val, fallback) => {
+  if (val === true || val === 'true') return true;
+  if (val === false || val === 'false') return false;
+  return fallback;
+};
+
 // @desc    Get List of Banners
 // @route   GET /api/banners
 // @access  Private
@@ -21,7 +27,8 @@ const getBanners = async (req, res, next) => {
 // @access  Private
 const createBanner = async (req, res, next) => {
   try {
-    const { title, subtitle, linkUrl, bannerLink, position, sortOrder, status } = req.body;
+    const { title, subtitle, linkUrl, bannerLink, position, sortOrder, status, showOpacity } = req.body;
+    const resolvedPosition = position || 'home_slider';
 
     let imageUrl = '';
     if (req.files && req.files.image && req.files.image[0]) {
@@ -42,9 +49,10 @@ const createBanner = async (req, res, next) => {
       mobileImageUrl,
       linkUrl: linkUrl || '',
       bannerLink: bannerLink || '',
-      position: position || 'home_slider',
+      position: resolvedPosition,
       sortOrder: sortOrder ? parseInt(sortOrder) : 0,
-      status: status !== undefined ? status : true
+      showOpacity: parseBannerBool(showOpacity, resolvedPosition !== 'promo_bottom'),
+      status: parseBannerBool(status, true)
     });
 
     await AdminLog.create({
@@ -75,7 +83,7 @@ const updateBanner = async (req, res, next) => {
       return res.status(404).json({ success: false, error: 'Banner not found' });
     }
 
-    const { title, subtitle, linkUrl, bannerLink, position, sortOrder, status, removeImage, removeMobileImage } = req.body;
+    const { title, subtitle, linkUrl, bannerLink, position, sortOrder, status, showOpacity, removeImage, removeMobileImage } = req.body;
 
     banner.title = title !== undefined ? title : banner.title;
     banner.subtitle = subtitle !== undefined ? subtitle : banner.subtitle;
@@ -83,7 +91,8 @@ const updateBanner = async (req, res, next) => {
     banner.bannerLink = bannerLink !== undefined ? bannerLink : banner.bannerLink;
     banner.position = position || banner.position;
     banner.sortOrder = sortOrder ? parseInt(sortOrder) : banner.sortOrder;
-    banner.status = status !== undefined ? status : banner.status;
+    banner.showOpacity = parseBannerBool(showOpacity, banner.showOpacity);
+    banner.status = parseBannerBool(status, banner.status);
 
     if (removeImage === 'true' || removeImage === true) {
       if (banner.imageUrl) {

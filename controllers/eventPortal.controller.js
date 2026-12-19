@@ -189,20 +189,8 @@ async function validateEventAndCouponForManager(eventId, couponId, managerId) {
     };
   }
 
-  // Check event-specific promo assignment & limit if configured
+  // Check event-specific promo assignment limit if configured
   if (event) {
-    if (
-      Array.isArray(event.promoCodes) &&
-      event.promoCodes.length > 0 &&
-      !event.promoCodes.some((id) => String(id) === String(coupon._id))
-    ) {
-      return {
-        valid: false,
-        status: 400,
-        error: `Promotional code ${coupon.code} is not enabled for this event.`
-      };
-    }
-
     const eventLimitEntry = (event.promoAssignmentLimits || []).find(
       (entry) => String(entry.couponId) === String(coupon._id)
     );
@@ -287,23 +275,18 @@ const getManagerEvents = async (req, res, next) => {
         (ev.promoAssignmentLimits || []).map((l) => [String(l.couponId), l.limit])
       );
 
-      // When an active event explicitly specifies promoCodes in krish-admin, use only those;
-      // otherwise fall back to all globally enabled event-form coupons.
+      // Merge event-specific promoCodes and all coupons marked "Show on Event Registration Form" in Admin
       const mergedMap = new Map();
-      const hasExplicitEventPromos = Array.isArray(ev.promoCodes) && ev.promoCodes.length > 0;
-      if (hasExplicitEventPromos) {
-        ev.promoCodes.forEach((c) => {
-          if (isCouponEligibleForEventForm(c, now)) {
-            mergedMap.set(String(c._id), c);
-          }
-        });
-      } else {
-        globalEligibleCoupons.forEach((c) => {
-          if (!mergedMap.has(String(c._id))) {
-            mergedMap.set(String(c._id), c);
-          }
-        });
-      }
+      (ev.promoCodes || []).forEach((c) => {
+        if (isCouponEligibleForEventForm(c, now)) {
+          mergedMap.set(String(c._id), c);
+        }
+      });
+      globalEligibleCoupons.forEach((c) => {
+        if (!mergedMap.has(String(c._id))) {
+          mergedMap.set(String(c._id), c);
+        }
+      });
 
       const eligiblePromos = Array.from(mergedMap.values())
         .filter((c) => {

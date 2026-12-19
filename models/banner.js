@@ -28,6 +28,10 @@ const BannerSchema = new mongoose.Schema({
     type: Number,
     default: 0
   },
+  showOpacity: {
+    type: Boolean,
+    default: false
+  },
   status: {
     type: Boolean,
     default: true
