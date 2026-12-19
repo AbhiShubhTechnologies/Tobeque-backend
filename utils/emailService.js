@@ -584,7 +584,6 @@ const sendEventConfirmationEmail = async ({
           <tr>
             <td style="padding:28px 28px 20px;border-bottom:1px solid #FBCFE8;text-align:center;">
               <div style="font-size:24px;font-weight:700;letter-spacing:0.22em;color:#831843;text-transform:uppercase;">TOBEQUE</div>
-              ${eventName ? `<div style="font-size:11px;letter-spacing:0.16em;color:#9D4D70;text-transform:uppercase;margin-top:6px;">${escapeHtml(eventName)}</div>` : ''}
             </td>
           </tr>
           <tr>
