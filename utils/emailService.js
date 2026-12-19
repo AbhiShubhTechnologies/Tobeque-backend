@@ -20,20 +20,24 @@ const getSmtpConfig = async () => {
     const map = {};
     settings.forEach((s) => { map[s.key] = s.value; });
 
+    const hasDbUser = Boolean(map.smtpUser && String(map.smtpUser).trim());
+    const hasDbPass = Boolean(map.smtpPassword && String(map.smtpPassword).trim());
+
     if (map.smtpHost && String(map.smtpHost).trim()) {
       host = String(map.smtpHost).trim();
       hasDbHostOverride = true;
     }
-    if (map.smtpPort && parseInt(map.smtpPort, 10)) {
+    // Only override .env SMTP_PORT if Admin Settings actually configured SMTP host or credentials
+    if ((hasDbHostOverride || (hasDbUser && hasDbPass)) && map.smtpPort && parseInt(map.smtpPort, 10)) {
       port = parseInt(map.smtpPort, 10);
     }
-    if (map.smtpUser && String(map.smtpUser).trim()) {
+    if (hasDbUser) {
       user = String(map.smtpUser).trim();
       if (!fromEmail || hasDbHostOverride) {
         fromEmail = user;
       }
     }
-    if (map.smtpPassword && String(map.smtpPassword).trim()) {
+    if (hasDbPass) {
       pass = String(map.smtpPassword).trim();
     }
     if (map.storeName && String(map.storeName).trim()) {
