@@ -1,6 +1,14 @@
 const jwt = require('jsonwebtoken');
 const { User } = require('../models');
 const { getPhoneSearchQuery, DEMO_PHONE_LAST10 } = require('../utils/phoneUtils');
+const { isWebOtpBypassActive } = require('../utils/otpBypass');
+
+const isBypassTokenExpired = (decoded) => {
+  if (!decoded || !decoded.otpBypassed) return false;
+  const bypassUntilMs = Number(decoded.bypassUntil) || 0;
+  if (bypassUntilMs > 0 && Date.now() >= bypassUntilMs) return true;
+  return !isWebOtpBypassActive();
+};
 
 // Protect route for regular users (not admins)
 const protectUser = async (req, res, next) => {
@@ -23,6 +31,14 @@ const protectUser = async (req, res, next) => {
         return res.status(401).json({
           success: false,
           error: 'Not authorized — invalid token type'
+        });
+      }
+
+      // Expire temporary OTP-bypassed sessions once the 7-day bypass window ends
+      if (isBypassTokenExpired(decoded)) {
+        return res.status(401).json({
+          success: false,
+          error: 'Temporary login session expired. Please verify your mobile number with OTP.'
         });
       }
 
@@ -112,7 +128,7 @@ const optionalProtectUser = async (req, res, next) => {
       token,
       process.env.JWT_SECRET || 'supersecretjwtsecretkeyshouldbecomplex39284'
     );
-    if (decoded.type !== 'user') {
+    if (decoded.type !== 'user' || isBypassTokenExpired(decoded)) {
       req.user = null;
       return next();
     }

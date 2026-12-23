@@ -15,6 +15,11 @@ const {
   normalizePhone,
   getPhoneSearchQuery,
 } = require('../utils/phoneUtils');
+const {
+  getWebOtpBypassUntilMs,
+  isWebOtpBypassActive,
+  isWebAuthClient,
+} = require('../utils/otpBypass');
 
 // Development fallback OTP if Fast2SMS key is missing
 const DEV_OTP = '123456';
@@ -57,16 +62,45 @@ async function ensureDemoUser(phone, { touchLastActive = false } = {}) {
   return user;
 }
 
-const generateUserToken = (id, client = 'app') => {
+const serializeUserAuthPayload = (user, overrides = {}) => ({
+  id: user.id,
+  phone: overrides.phone !== undefined ? overrides.phone : user.phone,
+  firstName: overrides.firstName !== undefined ? overrides.firstName : user.firstName,
+  lastName: overrides.lastName !== undefined ? overrides.lastName : user.lastName,
+  email: overrides.email !== undefined ? overrides.email : user.email,
+  status: overrides.status !== undefined ? overrides.status : user.status,
+  address: user.address || '',
+  city: user.city || '',
+  state: user.state || '',
+  zipCode: user.zipCode || '',
+  gender: user.gender || '',
+  shippingAddress: user.shippingAddress || '',
+  shippingCity: user.shippingCity || '',
+  shippingState: user.shippingState || '',
+  shippingZipCode: user.shippingZipCode || '',
+  profilePhoto: user.profilePhoto || '',
+});
+
+const generateUserToken = (id, client = 'app', options = {}) => {
   const isWeb = client === 'web';
+  const payload = { id, type: 'user', client: isWeb ? 'web' : 'app' };
+
+  let expiresIn = isWeb ? '24h' : (process.env.USER_JWT_EXPIRE || '365d');
+  if (isWeb && options.otpBypassed && options.bypassUntilMs > Date.now()) {
+    payload.otpBypassed = true;
+    payload.bypassUntil = options.bypassUntilMs;
+    const secondsUntilCutoff = Math.floor((options.bypassUntilMs - Date.now()) / 1000);
+    expiresIn = Math.max(60, Math.min(24 * 3600, secondsUntilCutoff));
+  }
+
   return jwt.sign(
-    { id, type: 'user', client: isWeb ? 'web' : 'app' },
+    payload,
     process.env.JWT_SECRET || 'supersecretjwtsecretkeyshouldbecomplex39284',
-    { expiresIn: isWeb ? '24h' : (process.env.USER_JWT_EXPIRE || '365d') }
+    { expiresIn }
   );
 };
 
-// @desc    Send OTP to mobile number
+// @desc    Send OTP to mobile number (or complete direct web login during temporary 7-day bypass)
 // @route   POST /api/user-auth/send-otp
 // @access  Public
 const sendOtp = async (req, res, next) => {
@@ -79,10 +113,28 @@ const sendOtp = async (req, res, next) => {
 
     const normalizedPhone = normalizePhone(phone);
     const searchQuery = getPhoneSearchQuery(phone);
+    const webBypassActive = isWebAuthClient(req) && isWebOtpBypassActive();
+    const bypassUntilMs = webBypassActive ? getWebOtpBypassUntilMs() : 0;
 
     // Apple App Store Review demo account bypass (recreates demo user if previously deleted)
     if (isDemoPhoneNumber(phone)) {
-      await ensureDemoUser(phone);
+      const demoUser = await ensureDemoUser(phone, { touchLastActive: webBypassActive });
+
+      if (webBypassActive) {
+        const token = generateUserToken(demoUser.id, 'web', { otpBypassed: true, bypassUntilMs });
+        return res.json({
+          success: true,
+          otpSkipped: true,
+          token,
+          user: serializeUserAuthPayload(demoUser, {
+            firstName: demoUser.firstName || DEMO_USER_DEFAULTS.firstName,
+            lastName: demoUser.lastName || DEMO_USER_DEFAULTS.lastName,
+            phone: String(phone).trim().startsWith('+91') ? (demoUser.phone || normalizedPhone) : '9999999999',
+            email: demoUser.email || DEMO_USER_DEFAULTS.email,
+            status: demoUser.status || 'active',
+          }),
+        });
+      }
 
       // Skip SMS gateway and return success
       return res.json({
@@ -104,7 +156,7 @@ const sendOtp = async (req, res, next) => {
         phone: normalizedPhone,
         firstName: '',
         lastName: '',
-        password: generatedOtp,
+        password: webBypassActive ? crypto.randomBytes(16).toString('hex') : generatedOtp,
         status: 'active'
       });
     } else if (user.phone !== normalizedPhone) {
@@ -114,6 +166,20 @@ const sendOtp = async (req, res, next) => {
 
     if (user.status === 'blocked') {
       return res.status(403).json({ success: false, error: 'This account has been blocked. Please contact support.' });
+    }
+
+    // Temporary 7-day website OTP bypass: issue short-lived session directly without SMS
+    if (webBypassActive) {
+      user.lastActiveAt = new Date();
+      await user.save();
+
+      const token = generateUserToken(user.id, 'web', { otpBypassed: true, bypassUntilMs });
+      return res.json({
+        success: true,
+        otpSkipped: true,
+        token,
+        user: serializeUserAuthPayload(user),
+      });
     }
 
     // Set OTP and expiry
@@ -148,6 +214,7 @@ const verifyOtp = async (req, res, next) => {
 
     const searchQuery = getPhoneSearchQuery(phone);
     const normalizedPhone = normalizePhone(phone);
+    const client = isWebAuthClient(req) ? 'web' : 'app';
 
     // Apple App Store Review demo account bypass (automatically recreates demo user if deleted)
     if (isDemoPhoneNumber(phone)) {
@@ -156,34 +223,18 @@ const verifyOtp = async (req, res, next) => {
       }
 
       const user = await ensureDemoUser(phone, { touchLastActive: true });
-
-      const clientHeader = (req.headers['x-client-platform'] || '').toLowerCase();
-      const platformBody = (req.body.platform || req.body.client || '').toLowerCase();
-      const client = (clientHeader === 'web' || platformBody === 'web') ? 'web' : 'app';
-
       const token = generateUserToken(user.id, client);
 
       return res.json({
         success: true,
         token,
-        user: {
-          id: user.id,
+        user: serializeUserAuthPayload(user, {
           firstName: user.firstName || DEMO_USER_DEFAULTS.firstName,
           lastName: user.lastName || DEMO_USER_DEFAULTS.lastName,
           phone: String(phone).trim().startsWith('+91') ? (user.phone || normalizedPhone) : '9999999999',
           email: user.email || DEMO_USER_DEFAULTS.email,
           status: user.status || 'active',
-          address: user.address || '',
-          city: user.city || '',
-          state: user.state || '',
-          zipCode: user.zipCode || '',
-          gender: user.gender || '',
-          shippingAddress: user.shippingAddress || '',
-          shippingCity: user.shippingCity || '',
-          shippingState: user.shippingState || '',
-          shippingZipCode: user.shippingZipCode || '',
-          profilePhoto: user.profilePhoto || ''
-        }
+        }),
       });
     }
 
@@ -214,33 +265,12 @@ const verifyOtp = async (req, res, next) => {
     user.lastActiveAt = new Date();
     await user.save();
 
-    const clientHeader = (req.headers['x-client-platform'] || '').toLowerCase();
-    const platformBody = (req.body.platform || req.body.client || '').toLowerCase();
-    const client = (clientHeader === 'web' || platformBody === 'web') ? 'web' : 'app';
-
     const token = generateUserToken(user.id, client);
 
     res.json({
       success: true,
       token,
-      user: {
-        id: user.id,
-        phone: user.phone,
-        firstName: user.firstName,
-        lastName: user.lastName,
-        email: user.email,
-        status: user.status,
-        address: user.address,
-        city: user.city,
-        state: user.state,
-        zipCode: user.zipCode,
-        gender: user.gender,
-        shippingAddress: user.shippingAddress,
-        shippingCity: user.shippingCity,
-        shippingState: user.shippingState,
-        shippingZipCode: user.shippingZipCode,
-        profilePhoto: user.profilePhoto
-      }
+      user: serializeUserAuthPayload(user),
     });
   } catch (error) {
     next(error);
