@@ -1,5 +1,5 @@
-// Temporary 7-day website OTP bypass cutoff (set WEB_OTP_BYPASS_UNTIL=off in .env to disable immediately)
-const DEFAULT_WEB_OTP_BYPASS_UNTIL = '2026-12-30T10:15:00+05:30';
+// Temporary website OTP bypass cutoff through Dec 31, 2026 (reverts to normal OTP on Jan 1, 2027 00:00 IST; set WEB_OTP_BYPASS_UNTIL=off to disable immediately)
+const DEFAULT_WEB_OTP_BYPASS_UNTIL = '2027-01-01T00:00:00+05:30';
 
 /**
  * Resolve the expiration timestamp (ms) for temporary website OTP-less login.
