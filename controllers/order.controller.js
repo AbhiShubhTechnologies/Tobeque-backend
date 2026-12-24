@@ -214,7 +214,15 @@ const getInvoiceDetails = async (req, res, next) => {
         shippingCost: order.shippingCost,
         discountAmount: order.discountAmount,
         totalAmount: order.totalAmount,
-        customer: order.user,
+        customer: order.user || (order.isGuest || order.guestName || order.guestEmail || order.guestPhone
+          ? {
+              firstName: order.guestName || 'Guest',
+              lastName: '',
+              email: order.guestEmail || '',
+              phone: order.guestPhone || '',
+              isGuest: true
+            }
+          : null),
         items: order.items
       }
     });
@@ -281,7 +289,7 @@ const confirmOrder = async (req, res, next) => {
         emailUser = await User.findById(order.user).select('firstName lastName email phone');
       }
 
-      // 2. If no user found or user has no email, extract from shippingAddress / billingAddress
+      // 2. If no user found or user has no email, extract from shippingAddress / billingAddress / guest fields
       if (!emailUser || !emailUser.email) {
         let addrEmail = null;
         let addrName = null;
@@ -301,8 +309,10 @@ const confirmOrder = async (req, res, next) => {
             addrName = addrName || billing?.name;
           } catch (e) {}
         }
+        addrEmail = addrEmail || order.guestEmail || null;
+        addrName = addrName || order.guestName || 'Customer';
         if (addrEmail) {
-          const nameParts = (addrName || 'Customer').split(' ');
+          const nameParts = String(addrName).trim().split(/\s+/);
           emailUser = {
             firstName: nameParts[0] || 'Customer',
             lastName: nameParts.slice(1).join(' ') || '',

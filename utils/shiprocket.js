@@ -265,8 +265,8 @@ const createShiprocketOrder = async (order, items) => {
     return digits.length > 10 ? digits.slice(-10) : digits;
   };
 
-  const billingPhone = sanitizePhone(billingAddr?.phone || shippingAddr?.phone || order.user?.phone);
-  const shippingPhone = sanitizePhone(shippingAddr?.phone || order.user?.phone);
+  const billingPhone = sanitizePhone(billingAddr?.phone || shippingAddr?.phone || order.user?.phone || order.guestPhone);
+  const shippingPhone = sanitizePhone(shippingAddr?.phone || order.user?.phone || order.guestPhone);
 
   const payload = {
     order_id: order.orderNumber,
@@ -274,7 +274,7 @@ const createShiprocketOrder = async (order, items) => {
     pickup_location: await getFirstPickupLocation(),
 
     // Billing Details
-    billing_customer_name: billingAddr?.name || shippingAddr?.name || order.user?.firstName || 'Customer',
+    billing_customer_name: billingAddr?.name || shippingAddr?.name || order.user?.firstName || order.guestName || 'Customer',
     billing_last_name: order.user?.lastName || '',
     billing_address: billingAddr?.street || shippingAddr?.street || '',
     billing_address_2: billingAddr?.address2 || '',
@@ -282,13 +282,13 @@ const createShiprocketOrder = async (order, items) => {
     billing_pincode: billingAddr?.zip || shippingAddr?.zip || '',
     billing_state: billingAddr?.state || shippingAddr?.state || '',
     billing_country: billingAddr?.country || shippingAddr?.country || 'India',
-    billing_email: order.user?.email || '',
+    billing_email: order.user?.email || billingAddr?.email || shippingAddr?.email || order.guestEmail || '',
     billing_phone: billingPhone,
     billing_alternate_phone: '',
 
     // Shipping Details (same as billing if not different)
     shipping_is_billing: false,
-    shipping_customer_name: shippingAddr?.name || 'Customer',
+    shipping_customer_name: shippingAddr?.name || order.guestName || 'Customer',
     shipping_last_name: '',
     shipping_address: shippingAddr?.street || '',
     shipping_address_2: shippingAddr?.address2 || '',
@@ -296,7 +296,7 @@ const createShiprocketOrder = async (order, items) => {
     shipping_pincode: shippingAddr?.zip || '',
     shipping_country: shippingAddr?.country || 'India',
     shipping_state: shippingAddr?.state || '',
-    shipping_email: order.user?.email || '',
+    shipping_email: order.user?.email || shippingAddr?.email || billingAddr?.email || order.guestEmail || '',
     shipping_phone: shippingPhone,
 
     // Order Items

@@ -394,6 +394,10 @@ async function findOrCreateCustomerByPhone({ normalizedPhone, firstName, lastNam
       customer.phoneVerified = true;
       dirty = true;
     }
+    if (customer.isGuest) {
+      customer.isGuest = false;
+      dirty = true;
+    }
     if (customer.phone !== normalizedPhone) {
       customer.phone = normalizedPhone;
       dirty = true;
@@ -662,9 +666,10 @@ const sendEventRegistrationOtp = async (req, res, next) => {
       }
 
       const isRegisteredCustomer = Boolean(
-        existingCustomer.phoneVerified ||
-        (existingCustomer.firstName && existingCustomer.firstName.trim()) ||
-        (existingCustomer.email && existingCustomer.email.trim())
+        !existingCustomer.isGuest &&
+        (existingCustomer.phoneVerified ||
+          (existingCustomer.firstName && existingCustomer.firstName.trim()) ||
+          (existingCustomer.email && existingCustomer.email.trim()))
       );
 
       if (isRegisteredCustomer) {
@@ -902,6 +907,10 @@ const verifyEventRegistrationOtp = async (req, res, next) => {
       let dirty = false;
       if (!customer.phoneVerified) {
         customer.phoneVerified = true;
+        dirty = true;
+      }
+      if (customer.isGuest) {
+        customer.isGuest = false;
         dirty = true;
       }
       if (customer.phone !== registration.phone) {

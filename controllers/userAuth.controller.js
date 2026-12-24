@@ -15,11 +15,6 @@ const {
   normalizePhone,
   getPhoneSearchQuery,
 } = require('../utils/phoneUtils');
-const {
-  getWebOtpBypassUntilMs,
-  isWebOtpBypassActive,
-  isWebAuthClient,
-} = require('../utils/otpBypass');
 
 // Development fallback OTP if Fast2SMS key is missing
 const DEV_OTP = '123456';
@@ -81,26 +76,16 @@ const serializeUserAuthPayload = (user, overrides = {}) => ({
   profilePhoto: user.profilePhoto || '',
 });
 
-const generateUserToken = (id, client = 'app', options = {}) => {
+const generateUserToken = (id, client = 'app') => {
   const isWeb = client === 'web';
-  const payload = { id, type: 'user', client: isWeb ? 'web' : 'app' };
-
-  let expiresIn = isWeb ? '24h' : (process.env.USER_JWT_EXPIRE || '365d');
-  if (isWeb && options.otpBypassed && options.bypassUntilMs > Date.now()) {
-    payload.otpBypassed = true;
-    payload.bypassUntil = options.bypassUntilMs;
-    const secondsUntilCutoff = Math.floor((options.bypassUntilMs - Date.now()) / 1000);
-    expiresIn = Math.max(60, Math.min(24 * 3600, secondsUntilCutoff));
-  }
-
   return jwt.sign(
-    payload,
+    { id, type: 'user', client: isWeb ? 'web' : 'app' },
     process.env.JWT_SECRET || 'supersecretjwtsecretkeyshouldbecomplex39284',
-    { expiresIn }
+    { expiresIn: isWeb ? '24h' : (process.env.USER_JWT_EXPIRE || '365d') }
   );
 };
 
-// @desc    Send OTP to mobile number (or complete direct web login during temporary 7-day bypass)
+// @desc    Send OTP to mobile number
 // @route   POST /api/user-auth/send-otp
 // @access  Public
 const sendOtp = async (req, res, next) => {
@@ -113,28 +98,10 @@ const sendOtp = async (req, res, next) => {
 
     const normalizedPhone = normalizePhone(phone);
     const searchQuery = getPhoneSearchQuery(phone);
-    const webBypassActive = isWebAuthClient(req) && isWebOtpBypassActive();
-    const bypassUntilMs = webBypassActive ? getWebOtpBypassUntilMs() : 0;
 
     // Apple App Store Review demo account bypass (recreates demo user if previously deleted)
     if (isDemoPhoneNumber(phone)) {
-      const demoUser = await ensureDemoUser(phone, { touchLastActive: webBypassActive });
-
-      if (webBypassActive) {
-        const token = generateUserToken(demoUser.id, 'web', { otpBypassed: true, bypassUntilMs });
-        return res.json({
-          success: true,
-          otpSkipped: true,
-          token,
-          user: serializeUserAuthPayload(demoUser, {
-            firstName: demoUser.firstName || DEMO_USER_DEFAULTS.firstName,
-            lastName: demoUser.lastName || DEMO_USER_DEFAULTS.lastName,
-            phone: String(phone).trim().startsWith('+91') ? (demoUser.phone || normalizedPhone) : '9999999999',
-            email: demoUser.email || DEMO_USER_DEFAULTS.email,
-            status: demoUser.status || 'active',
-          }),
-        });
-      }
+      await ensureDemoUser(phone);
 
       // Skip SMS gateway and return success
       return res.json({
@@ -156,7 +123,7 @@ const sendOtp = async (req, res, next) => {
         phone: normalizedPhone,
         firstName: '',
         lastName: '',
-        password: webBypassActive ? crypto.randomBytes(16).toString('hex') : generatedOtp,
+        password: generatedOtp,
         status: 'active'
       });
     } else if (user.phone !== normalizedPhone) {
@@ -166,20 +133,6 @@ const sendOtp = async (req, res, next) => {
 
     if (user.status === 'blocked') {
       return res.status(403).json({ success: false, error: 'This account has been blocked. Please contact support.' });
-    }
-
-    // Temporary 7-day website OTP bypass: issue short-lived session directly without SMS
-    if (webBypassActive) {
-      user.lastActiveAt = new Date();
-      await user.save();
-
-      const token = generateUserToken(user.id, 'web', { otpBypassed: true, bypassUntilMs });
-      return res.json({
-        success: true,
-        otpSkipped: true,
-        token,
-        user: serializeUserAuthPayload(user),
-      });
     }
 
     // Set OTP and expiry
@@ -214,7 +167,9 @@ const verifyOtp = async (req, res, next) => {
 
     const searchQuery = getPhoneSearchQuery(phone);
     const normalizedPhone = normalizePhone(phone);
-    const client = isWebAuthClient(req) ? 'web' : 'app';
+    const clientHeader = (req.headers['x-client-platform'] || '').toLowerCase();
+    const platformBody = (req.body.platform || req.body.client || '').toLowerCase();
+    const client = (clientHeader === 'web' || platformBody === 'web') ? 'web' : 'app';
 
     // Apple App Store Review demo account bypass (automatically recreates demo user if deleted)
     if (isDemoPhoneNumber(phone)) {
@@ -262,6 +217,7 @@ const verifyOtp = async (req, res, next) => {
     user.otpCode = null;
     user.otpExpiry = null;
     user.phoneVerified = true;
+    user.isGuest = false;
     user.lastActiveAt = new Date();
     await user.save();
 
@@ -468,15 +424,132 @@ const saveDefaultAddressIfEmpty = async (userId, finalBillingAddress, finalAddre
   await userDoc.save();
 };
 
-// @desc    Place a new order
+// Resolve authenticated customer or guest contact details for order placement without creating User accounts for guests
+const resolveOrderActor = (req) => {
+  const {
+    shippingAddress,
+    billingAddress,
+    customerName,
+    customerPhone,
+    customerEmail
+  } = req.body || {};
+
+  const shipObj = typeof shippingAddress === 'object' && shippingAddress ? shippingAddress : {};
+  const billObj = typeof billingAddress === 'object' && billingAddress ? billingAddress : {};
+
+  if (req.user) {
+    return {
+      isGuest: false,
+      userId: req.user.id,
+      customer: req.user,
+      guestName: '',
+      guestEmail: '',
+      guestPhone: '',
+      resolvedName: customerName || billObj.name || shipObj.name || `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || '',
+      resolvedPhone: customerPhone || billObj.phone || shipObj.phone || req.user.phone || '',
+      resolvedEmail: customerEmail || billObj.email || shipObj.email || req.user.email || '',
+      notifyUser: req.user,
+    };
+  }
+
+  const resolvedName = String(customerName || billObj.name || shipObj.name || 'Guest Customer').trim();
+  const rawPhone = String(customerPhone || billObj.phone || shipObj.phone || '').trim();
+  const resolvedPhone = normalizePhone(rawPhone) || rawPhone;
+  const resolvedEmail = String(customerEmail || billObj.email || shipObj.email || '').trim().toLowerCase();
+  const nameParts = resolvedName.split(/\s+/);
+
+  return {
+    isGuest: true,
+    userId: null,
+    customer: null,
+    guestName: resolvedName,
+    guestEmail: resolvedEmail,
+    guestPhone: resolvedPhone,
+    resolvedName,
+    resolvedPhone,
+    resolvedEmail,
+    notifyUser: {
+      firstName: nameParts[0] || 'Guest',
+      lastName: nameParts.slice(1).join(' ') || '',
+      email: resolvedEmail,
+      phone: resolvedPhone,
+      isGuest: true,
+    },
+  };
+};
+
+// Use existing account when logged in, or find/create a Guest customer entry when checking out without login
+const resolveOrderCustomerId = async (actor, finalBillingAddress, finalAddress) => {
+  if (!actor.isGuest && actor.userId) {
+    await saveDefaultAddressIfEmpty(actor.userId, finalBillingAddress, finalAddress).catch((err) => {
+      console.error('[Profile] Failed to auto-save order address:', err.message);
+    });
+    return actor.userId;
+  }
+
+  const searchQuery = getPhoneSearchQuery(actor.resolvedPhone);
+  let customerDoc = await User.findOne(searchQuery).sort({ isGuest: 1, createdAt: 1 });
+
+  const nameParts = String(actor.resolvedName || 'Guest Customer').trim().split(/\s+/).filter(Boolean);
+  const firstName = nameParts[0] || 'Guest';
+  const lastName = nameParts.slice(1).join(' ');
+
+  if (!customerDoc) {
+    customerDoc = await User.create({
+      firstName,
+      lastName,
+      phone: actor.resolvedPhone,
+      ...(actor.resolvedEmail ? { email: actor.resolvedEmail } : {}),
+      phoneVerified: false,
+      isGuest: true,
+      password: crypto.randomBytes(16).toString('hex'),
+      status: 'active'
+    });
+    await saveDefaultAddressIfEmpty(customerDoc.id, finalBillingAddress, finalAddress).catch((err) => {
+      console.error('[Profile] Failed to save guest order address:', err.message);
+    });
+    return customerDoc._id;
+  }
+
+  if (customerDoc.isGuest) {
+    let dirty = false;
+    if (!customerDoc.firstName && firstName) {
+      customerDoc.firstName = firstName;
+      dirty = true;
+    }
+    if (!customerDoc.lastName && lastName) {
+      customerDoc.lastName = lastName;
+      dirty = true;
+    }
+    if (!customerDoc.email && actor.resolvedEmail) {
+      customerDoc.email = actor.resolvedEmail;
+      dirty = true;
+    }
+    if (dirty) {
+      await customerDoc.save();
+    }
+    await saveDefaultAddressIfEmpty(customerDoc.id, finalBillingAddress, finalAddress).catch((err) => {
+      console.error('[Profile] Failed to update guest order address:', err.message);
+    });
+  }
+
+  return customerDoc._id;
+};
+
+// @desc    Place a new order (supports authenticated users and guest checkout)
 // @route   POST /api/user-auth/orders
-// @access  Private (user)
+// @access  Public (optional user auth)
 const createOrder = async (req, res, next) => {
   try {
-    const { shippingAddress, billingAddress, items, customerName, customerPhone, couponCode, paymentMethod, notes, companyName, companyGst, shippingCost: clientShippingCost, metaEventId, fbp, fbc } = req.body;
+    const { shippingAddress, billingAddress, items, couponCode, paymentMethod, notes, companyName, companyGst, shippingCost: clientShippingCost, metaEventId, fbp, fbc } = req.body;
 
     if (!items || items.length === 0) {
       return res.status(400).json({ success: false, error: 'No items in order' });
+    }
+
+    const actor = resolveOrderActor(req);
+    if (actor.isGuest && (!actor.resolvedPhone || !actor.resolvedEmail)) {
+      return res.status(400).json({ success: false, error: 'Mobile number and email address are required to place an order.' });
     }
 
     // Generate unique order number
@@ -525,7 +598,7 @@ const createOrder = async (req, res, next) => {
         couponClaim = await claimCouponForRedemption({
           code: couponCode,
           subtotal,
-          customer: req.user
+          customer: actor.customer
         });
         appliedCouponCode = couponClaim.coupon.code;
         discountAmount = couponClaim.discountAmount;
@@ -546,26 +619,39 @@ const createOrder = async (req, res, next) => {
     const totalAmount = subtotal - discountAmount + shippingCost;
 
     // Format address object to match Admin OrderDetail.jsx expectation
-    const finalAddress = typeof shippingAddress === 'object' ? shippingAddress : {
-      name: customerName || `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || '',
-      phone: customerPhone || req.user.phone || '',
-      street: shippingAddress || req.user.address || 'N/A',
-      city: req.user.city || '',
-      state: req.user.state || '',
-      zip: req.user.zipCode || '',
+    const finalAddress = typeof shippingAddress === 'object' ? {
+      ...shippingAddress,
+      ...(actor.resolvedEmail && !shippingAddress.email ? { email: actor.resolvedEmail } : {}),
+    } : {
+      name: actor.resolvedName || '',
+      phone: actor.resolvedPhone || '',
+      email: actor.resolvedEmail || '',
+      street: shippingAddress || req.user?.address || 'N/A',
+      city: req.user?.city || '',
+      state: req.user?.state || '',
+      zip: req.user?.zipCode || '',
       country: 'India'
     };
 
     const addressString = JSON.stringify(finalAddress);
     
-    const finalBillingAddress = typeof billingAddress === 'object' ? billingAddress : finalAddress;
+    const finalBillingAddress = typeof billingAddress === 'object' ? {
+      ...billingAddress,
+      ...(actor.resolvedEmail && !billingAddress.email ? { email: actor.resolvedEmail } : {}),
+    } : finalAddress;
     const billingAddressString = JSON.stringify(finalBillingAddress);
+
+    const orderUserId = await resolveOrderCustomerId(actor, finalBillingAddress, finalAddress);
 
     // Create the order (roll back coupon claim if DB write fails)
     let order;
     try {
       order = await Order.create({
-        user: req.user.id,
+        user: orderUserId,
+        isGuest: actor.isGuest,
+        guestName: actor.guestName,
+        guestEmail: actor.guestEmail,
+        guestPhone: actor.guestPhone,
         orderNumber,
         subtotal,
         shippingCost,
@@ -616,12 +702,8 @@ const createOrder = async (req, res, next) => {
       }
     }
 
-    await saveDefaultAddressIfEmpty(req.user.id, finalBillingAddress, finalAddress).catch((err) => {
-      console.error('[Profile] Failed to auto-save order address:', err.message);
-    });
-
-        // Order created successfully — trigger real-time admin alert
-    notifyAdminNewOrder(order, req.user).catch((err) => {
+    // Order created successfully — trigger real-time admin alert
+    notifyAdminNewOrder(order, actor.notifyUser).catch((err) => {
       console.error('[Notification] Failed to alert admin for order:', err);
     });
 
@@ -630,10 +712,12 @@ const createOrder = async (req, res, next) => {
     if (paymentMethod === 'cod' && !order.metaPurchaseSent) {
       try {
         const capiItems = await OrderItem.find({ order: order._id });
-        const userForCapi = await User.findById(req.user.id).select('email phone firstName lastName').lean();
+        const userForCapi = actor.userId
+          ? (await User.findById(actor.userId).select('email phone firstName lastName').lean()) || actor.notifyUser
+          : actor.notifyUser;
         sendPurchaseEvent({
           order: order.toObject ? order.toObject() : order,
-          user: userForCapi || req.user,
+          user: userForCapi,
           items: capiItems,
           eventId: finalEventId,
           requestMeta: {
@@ -798,9 +882,9 @@ const createRazorpayOrder = async (req, res, next) => {
   }
 };
 
-// @desc    Verify Razorpay Payment and Place Order
+// @desc    Verify Razorpay Payment and Place Order (supports authenticated users and guest checkout)
 // @route   POST /api/user-auth/razorpay/verify
-// @access  Private (user)
+// @access  Public (optional user auth)
 const verifyRazorpayPayment = async (req, res, next) => {
   try {
     const { 
@@ -811,8 +895,6 @@ const verifyRazorpayPayment = async (req, res, next) => {
       shippingAddress, 
       billingAddress, 
       items, 
-      customerName, 
-      customerPhone, 
       couponCode, 
       notes,
       companyName,
@@ -821,6 +903,11 @@ const verifyRazorpayPayment = async (req, res, next) => {
       fbp,
       fbc
     } = req.body;
+
+    const actor = resolveOrderActor(req);
+    if (actor.isGuest && (!actor.resolvedPhone || !actor.resolvedEmail)) {
+      return res.status(400).json({ success: false, error: 'Mobile number and email address are required to complete your order.' });
+    }
 
     const isZeroAmountOrder = (razorpay_order_id === 'order_zero_discount' || razorpay_payment_id === 'pay_zero_discount');
 
@@ -885,7 +972,7 @@ const verifyRazorpayPayment = async (req, res, next) => {
         couponClaim = await claimCouponForRedemption({
           code: couponCode,
           subtotal,
-          customer: req.user
+          customer: actor.customer
         });
         appliedCouponCode = couponClaim.coupon.code;
         discountAmount = couponClaim.discountAmount;
@@ -902,18 +989,32 @@ const verifyRazorpayPayment = async (req, res, next) => {
     const shippingCost = parseFloat(req.body.shippingCost) || 0;
     const totalAmount = Math.max(0, subtotal - discountAmount + shippingCost);
 
-    const finalAddress = typeof shippingAddress === 'object' ? shippingAddress : {
-      name: customerName || `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || '',
-      phone: customerPhone || req.user.phone || '',
-      street: shippingAddress || req.user.address || 'N/A',
-      city: req.user.city || '', state: req.user.state || '', zip: req.user.zipCode || '', country: 'India'
+    const finalAddress = typeof shippingAddress === 'object' ? {
+      ...shippingAddress,
+      ...(actor.resolvedEmail && !shippingAddress.email ? { email: actor.resolvedEmail } : {}),
+    } : {
+      name: actor.resolvedName || '',
+      phone: actor.resolvedPhone || '',
+      email: actor.resolvedEmail || '',
+      street: shippingAddress || req.user?.address || 'N/A',
+      city: req.user?.city || '', state: req.user?.state || '', zip: req.user?.zipCode || '', country: 'India'
     };
-    const finalBillingAddress = typeof billingAddress === 'object' ? billingAddress : finalAddress;
+    const finalBillingAddress = typeof billingAddress === 'object' ? {
+      ...billingAddress,
+      ...(actor.resolvedEmail && !billingAddress.email ? { email: actor.resolvedEmail } : {}),
+    } : finalAddress;
+
+    const orderUserId = await resolveOrderCustomerId(actor, finalBillingAddress, finalAddress);
 
     let order;
     try {
       order = await Order.create({
-        user: req.user.id, orderNumber, subtotal, shippingCost, totalAmount, orderStatus: 'pending',
+        user: orderUserId,
+        isGuest: actor.isGuest,
+        guestName: actor.guestName,
+        guestEmail: actor.guestEmail,
+        guestPhone: actor.guestPhone,
+        orderNumber, subtotal, shippingCost, totalAmount, orderStatus: 'pending',
         paymentStatus: 'paid',
         paymentMethod: 'online',
         shippingStatus: 'pending',
@@ -947,12 +1048,8 @@ const verifyRazorpayPayment = async (req, res, next) => {
       }
     }
 
-    await saveDefaultAddressIfEmpty(req.user.id, finalBillingAddress, finalAddress).catch((err) => {
-      console.error('[Profile] Failed to auto-save order address:', err.message);
-    });
-
-        // Order created & verified — trigger real-time admin alert
-    notifyAdminNewOrder(order, req.user).catch((err) => {
+    // Order created & verified — trigger real-time admin alert
+    notifyAdminNewOrder(order, actor.notifyUser).catch((err) => {
       console.error('[Notification] Failed to alert admin for verified order:', err);
     });
 
@@ -961,10 +1058,12 @@ const verifyRazorpayPayment = async (req, res, next) => {
     if (!order.metaPurchaseSent) {
       try {
         const capiOnlineItems = await OrderItem.find({ order: order._id });
-        const userForCapiOnline = await User.findById(req.user.id).select('email phone firstName lastName').lean();
+        const userForCapiOnline = actor.userId
+          ? (await User.findById(actor.userId).select('email phone firstName lastName').lean()) || actor.notifyUser
+          : actor.notifyUser;
         sendPurchaseEvent({
           order: order.toObject ? order.toObject() : order,
-          user: userForCapiOnline || req.user,
+          user: userForCapiOnline,
           items: capiOnlineItems,
           eventId: finalOnlineEventId,
           requestMeta: {
