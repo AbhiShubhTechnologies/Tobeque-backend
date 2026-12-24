@@ -1,7 +1,7 @@
 const jwt = require('jsonwebtoken');
 const { User, Order, OrderItem, Product, Coupon, CustomerPromoAssignment } = require('../models');
 const { sendOrderConfirmationEmail } = require('../utils/emailService');
-const { sendOtpViaSMS } = require('../utils/smsService');
+const { sendOtpViaSMS, getLastSmsError } = require('../utils/smsService');
 const Razorpay = require('razorpay');
 const crypto = require('crypto');
 const { notifyAdminNewOrder } = require('../utils/adminNotificationService');
@@ -142,7 +142,13 @@ const sendOtp = async (req, res, next) => {
     await user.save();
 
     // Send SMS via Fast2SMS
-    await sendOtpViaSMS(normalizedPhone, generatedOtp);
+    const smsSent = await sendOtpViaSMS(normalizedPhone, generatedOtp);
+    if (!smsSent) {
+      return res.status(502).json({
+        success: false,
+        error: getLastSmsError() || 'Failed to send OTP SMS. Please try again.'
+      });
+    }
 
     res.json({
       success: true,

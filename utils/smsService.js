@@ -1,16 +1,21 @@
 const axios = require('axios');
 
+let lastSmsError = '';
+
+exports.getLastSmsError = () => lastSmsError;
+
 /**
  * Sends OTP via Fast2SMS DLT route
  * @param {string} mobile - 10-digit mobile number
  * @param {string} otp - 6-digit OTP code
  */
 exports.sendOtpViaSMS = async (mobile, otp) => {
+  lastSmsError = '';
   try {
     const normalizedMobile = String(mobile).replace(/\D/g, '').slice(-10);
 
     if (process.env.FAST2SMS_API_KEY) {
-      await axios.post(
+      const response = await axios.post(
         'https://www.fast2sms.com/dev/bulkV2',
         {
           route: 'dlt',
@@ -28,6 +33,13 @@ exports.sendOtpViaSMS = async (mobile, otp) => {
           }
         }
       );
+
+      if (response?.data && response.data.return === false) {
+        lastSmsError = String(response.data.message || 'SMS provider rejected OTP request');
+        console.error('Fast2SMS rejected OTP:', lastSmsError);
+        return false;
+      }
+
       if (process.env.NODE_ENV !== 'production') {
         console.log(`[Fast2SMS] OTP sent to ${normalizedMobile}`);
       }
@@ -39,6 +51,8 @@ exports.sendOtpViaSMS = async (mobile, otp) => {
     }
     return true;
   } catch (e) {
+    const errDetail = e.response?.data?.message || e.response?.data?.error || e.message || 'SMS provider error';
+    lastSmsError = String(errDetail);
     console.error('Fast2SMS error:', e.response?.data || e.message);
     return false;
   }
