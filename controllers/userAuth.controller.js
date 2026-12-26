@@ -144,9 +144,13 @@ const sendOtp = async (req, res, next) => {
     // Send SMS via Fast2SMS
     const smsSent = await sendOtpViaSMS(normalizedPhone, generatedOtp);
     if (!smsSent) {
+      const providerErr = getLastSmsError();
+      if (providerErr) {
+        console.error(`[Auth] OTP SMS failed for ${normalizedPhone}: ${providerErr}`);
+      }
       return res.status(502).json({
         success: false,
-        error: getLastSmsError() || 'Failed to send OTP SMS. Please try again.'
+        error: 'We are temporarily unable to send the OTP right now. Please try again in a few minutes.'
       });
     }
 
